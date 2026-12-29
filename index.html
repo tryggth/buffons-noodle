@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Buffon’s Noodle &amp; Cauchy–Crofton Arc Length</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23F7F3EB'/%3E%3Cline x1='3' y1='11' x2='29' y2='11' stroke='%23C7C0B3' stroke-width='2'/%3E%3Cline x1='3' y1='21' x2='29' y2='21' stroke='%23C7C0B3' stroke-width='2'/%3E%3Cpath d='M5 24 Q11 5 17 16 T27 8' fill='none' stroke='%231B365D' stroke-width='2.8' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='11' r='2.6' fill='%23C85A32'/%3E%3Ccircle cx='20' cy='21' r='2.6' fill='%23C85A32'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand-group">
+        <h1>Buffon’s Noodle &amp; Cauchy–Crofton Arc Length</h1>
+        <p class="subtitle">Live Geometric Probability Demo &middot; <em>Climbing Toward Arithmetic Tensor Geometry</em></p>
+      </div>
+      <div class="mode-switch" role="tablist" aria-label="Sampling mode">
+        <button type="button" class="mode-btn is-active" id="modeCroftonBtn" data-mode="crofton" role="tab" aria-selected="true">
+          <span class="mode-tag">Mode A</span>
+          <span class="mode-name">Random Lines (Cauchy–Crofton)</span>
+        </button>
+        <button type="button" class="mode-btn" id="modePlankBtn" data-mode="plank" role="tab" aria-selected="false">
+          <span class="mode-tag">Mode B</span>
+          <span class="mode-name">Plank Floor (Buffon)</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="stage-column" aria-label="Simulation canvas">
+        <div class="stage-toolbar">
+          <div class="segmented-group" role="tablist" aria-label="Arena view">
+            <button type="button" class="seg-btn is-active" id="view2dBtn" data-view="2d" role="tab" aria-selected="true">2D Drop Arena</button>
+            <button type="button" class="seg-btn" id="view3dBtn" data-view="3d" role="tab" aria-selected="false">3D Distribution</button>
+          </div>
+          <div class="stage-tools-group" id="stage2dTools">
+            <label class="checkbox-inline stage-check" for="showCoordsToggle" data-tooltip-key="toggle-coords">
+              <input type="checkbox" id="showCoordsToggle" checked>
+              <span>Show coordinates</span>
+            </label>
+          </div>
+          <div class="stage-tools-group" id="stage3dTools" hidden>
+            <div class="segmented-group" id="zModeToggle" role="group" aria-label="3D surface height">
+              <button type="button" class="seg-btn is-active" data-zmode="density" data-tooltip-key="zmode-density">Density <em>f</em></button>
+              <button type="button" class="seg-btn" data-zmode="crossings" data-tooltip-key="zmode-crossings">Crossings <em>n</em></button>
+            </div>
+            <button type="button" class="action-btn action-btn-sm" id="reset3dViewBtn">Reset View</button>
+          </div>
+        </div>
+        <div class="canvas-stage" id="mainCanvasWrap">
+          <canvas id="mainCanvas" aria-label="Interactive geometric probability canvas"></canvas>
+          <div class="stage-hud stage-hud-left" id="stageInfoBadge">Cauchy–Crofton &middot; R = 1.25</div>
+          <div class="stage-hud stage-hud-right is-idle" id="lastTossBadge">Ready &mdash; press +1 Toss</div>
+          <div class="stage-hud stage-hud-bottom-left" id="coordReadoutBadge" hidden></div>
+          <div class="draw-prompt" id="drawPromptOverlay" hidden>
+            <strong>Draw Freehand Noodle</strong>
+            <span>Click &amp; drag anywhere on the canvas to sketch your curve.</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="control-column" aria-label="Controls and live readouts">
+        <section class="card settings-card" id="modeSettingsCard">
+          <div id="plankControls" class="mode-panel" hidden>
+            <div class="setting-row spacing-row">
+              <div class="setting-label-group">
+                <span class="card-label">Plank Spacing <em>D</em></span>
+                <span class="value-chip" id="plankSpacingReadout">D = 0.50</span>
+              </div>
+              <div class="spacing-controls">
+                <div class="segmented-group" role="group" aria-label="Plank spacing presets">
+                  <button type="button" class="seg-btn" data-spacing="0.25">0.25</button>
+                  <button type="button" class="seg-btn is-active" data-spacing="0.50">0.50</button>
+                  <button type="button" class="seg-btn" data-spacing="0.75">0.75</button>
+                  <button type="button" class="seg-btn" data-spacing="1.00">1.00</button>
+                </div>
+                <input type="range" id="plankSpacingRange" min="0.25" max="1.00" step="0.25" value="0.50" aria-label="Plank spacing D">
+              </div>
+            </div>
+            <div class="setting-row perspective-row">
+              <span class="card-label">Visual Perspective</span>
+              <div class="segmented-group segmented-wide" id="perspectiveToggle" role="group" aria-label="Visual perspective">
+                <button type="button" class="seg-btn is-active" data-perspective="drop-floor">Drop Floor onto Noodle</button>
+                <button type="button" class="seg-btn" data-perspective="toss-noodle">Toss Noodle onto Floor</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="croftonControls" class="mode-panel">
+            <div class="crofton-info">
+              <div class="setting-label-group">
+                <span class="card-label">Bounding Disk Radius <em>R</em></span>
+                <span class="value-chip value-chip-teal" id="croftonRadiusReadout">R = 1.25</span>
+                <span class="auto-expand-badge" id="autoExpandBadge" hidden>auto-expanded</span>
+              </div>
+              <p class="crofton-note">
+                Samples single Hesse-normal line <em>x cos &theta; + y sin &theta; = p</em> with
+                <strong>&theta; ~ Unif[0, &pi;)</strong> and <strong>p ~ Unif[&minus;R, R]</strong>.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section class="card shapes-card">
+          <div class="card-header-row">
+            <span class="card-label">Shape &amp; Freehand Noodle</span>
+            <label class="toggle-pill" for="showHullToggle">
+              <input type="checkbox" id="showHullToggle">
+              <span>Show Rubber-Band Convex Hull</span>
+            </label>
+          </div>
+          <div class="preset-grid" role="group" aria-label="Shape presets">
+            <button type="button" class="preset-btn is-active" data-preset="needle" data-tooltip-key="shape-needle">
+              <span class="preset-name">Unit Needle</span>
+              <span class="preset-meta">L = 1.0000</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="triangle" data-tooltip-key="shape-triangle">
+              <span class="preset-name">Equilateral &triangle;</span>
+              <span class="preset-meta">L = 3.0000</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="square" data-tooltip-key="shape-square">
+              <span class="preset-name">Unit Square</span>
+              <span class="preset-meta">L = 4.0000</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="circle" data-tooltip-key="shape-circle">
+              <span class="preset-name">Circle (d = 1)</span>
+              <span class="preset-meta">L &approx; &pi;</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="reuleaux" data-tooltip-key="shape-reuleaux">
+              <span class="preset-name">Reuleaux &triangle;</span>
+              <span class="preset-meta">width 1 &middot; &approx; &pi;</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="pentagram" data-tooltip-key="shape-pentagram">
+              <span class="preset-name">Pentagram</span>
+              <span class="preset-meta">outline &middot; 10/&phi;</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="pentagram-full" data-tooltip-key="shape-pentagram-full">
+              <span class="preset-name">Full Pentagram</span>
+              <span class="preset-meta">5 chords &middot; 5&phi;</span>
+            </button>
+            <button type="button" class="preset-btn preset-btn-draw" data-preset="freehand" data-tooltip-key="shape-freehand">
+              <span class="preset-name">Draw Freehand</span>
+              <span class="preset-meta">custom noodle</span>
+            </button>
+          </div>
+
+          <div class="freehand-toolbar" id="freehandToolbar" hidden>
+            <label class="checkbox-inline" for="multiStrokeToggle">
+              <input type="checkbox" id="multiStrokeToggle">
+              <span>Allow multiple strokes (broken noodle)</span>
+            </label>
+            <div class="freehand-actions">
+              <span class="stroke-badge" id="strokeCountBadge">0 pieces</span>
+              <button type="button" class="action-btn action-btn-sm" id="clearDrawingBtn">Clear Drawing</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card sim-card">
+          <div class="sim-btn-row">
+            <button type="button" class="action-btn action-btn-primary" id="btnToss1">+1 Toss</button>
+            <button type="button" class="action-btn" id="btnToss10">+10</button>
+            <button type="button" class="action-btn" id="btnToss100">+100</button>
+            <button type="button" class="action-btn" id="btnToss1000">+1,000</button>
+            <button type="button" class="action-btn action-btn-run" id="btnAutoRun" aria-pressed="false">Auto-Run</button>
+            <button type="button" class="action-btn action-btn-reset" id="btnResetTosses">Reset Tosses</button>
+          </div>
+          <div class="speed-row">
+            <label for="speedSlider" class="speed-label-title">Speed</label>
+            <input type="range" id="speedSlider" min="0" max="100" step="1" value="45" aria-label="Auto-run speed">
+            <span class="speed-value" id="speedLabel">45 /s</span>
+            <span class="shortcut-hint">Space: Run &middot; T: +1 &middot; R: Reset</span>
+          </div>
+        </section>
+
+        <section class="readout-grid has-hull" id="readoutGrid" aria-live="polite">
+          <div class="metric-card metric-teal" id="trueLengthCard" tabindex="0" data-tooltip-key="metric-true-length">
+            <span class="metric-title"><span class="metric-title-text">True Length (<em>L</em>)</span><span class="info-dot" aria-hidden="true">i</span></span>
+            <strong class="metric-value" id="valTrueLength">1.0000</strong>
+            <span class="metric-sub" id="subTrueLength">Unit Needle</span>
+          </div>
+
+          <div class="metric-card metric-accent" id="estimateCard" tabindex="0" data-tooltip-key="metric-estimate">
+            <span class="metric-title"><span class="metric-title-text" id="labelEstimate">Crofton Estimate (<span class="hat">L</span>)</span><span class="info-dot" aria-hidden="true">i</span></span>
+            <strong class="metric-value" id="valEstimate">&mdash;</strong>
+            <span class="metric-sub error-badge" id="valRelError">No tosses yet</span>
+          </div>
+
+          <div class="metric-card metric-navy" id="trialsCard" tabindex="0" data-tooltip-key="metric-trials">
+            <span class="metric-title"><span class="metric-title-text">Tosses (<em>N</em>) &amp; Crossings</span><span class="info-dot" aria-hidden="true">i</span></span>
+            <div class="metric-pair">
+              <strong class="metric-value metric-value-sm" id="valTrials">0</strong>
+              <span class="metric-sep">/</span>
+              <strong class="metric-value metric-value-sm" id="valCrossings">0</strong>
+            </div>
+            <span class="metric-sub" id="valAvgCrossings">Avg crossings / toss: &mdash;</span>
+          </div>
+
+          <div class="metric-card metric-hull" id="hullReadoutCard" tabindex="0" data-tooltip-key="metric-hull">
+            <span class="metric-title"><span class="metric-title-text" id="hullCardTitle">Hull Perimeter vs. 1-Bit Est.</span><span class="info-dot" aria-hidden="true">i</span></span>
+            <div class="hull-metrics-row">
+              <div class="hull-col">
+                <span class="hull-col-label">Perim(conv)</span>
+                <strong class="hull-col-value" id="valHullPerim">&mdash;</strong>
+              </div>
+              <div class="hull-col" id="hullModeBCol">
+                <span class="hull-col-label">1-Bit <span class="hat">Hull</span></span>
+                <strong class="hull-col-value" id="valHullEst">&mdash;</strong>
+              </div>
+              <div class="hull-col" id="hullModeACol" hidden>
+                <span class="hull-col-label">Half-Perim &delta;<sub>mw</sub></span>
+                <strong class="hull-col-value" id="valHalfPerim">&mdash;</strong>
+              </div>
+            </div>
+            <span class="metric-sub" id="valHullSub">&mdash;</span>
+          </div>
+        </section>
+
+        <section class="card chart-card">
+          <div class="chart-header">
+            <span class="card-label">Convergence of <span class="hat">L</span> over Tosses</span>
+            <div class="chart-legend" id="chartLegend">
+              <span class="legend-item"><span class="swatch swatch-accent"></span><span class="hat">L</span></span>
+              <span class="legend-item"><span class="swatch swatch-teal-dash"></span><em>L</em> true</span>
+              <span class="legend-item legend-mode-b" id="legendHullEst"><span class="swatch swatch-navy"></span><span class="hat">Hull</span></span>
+              <span class="legend-item legend-mode-b" id="legendHullTrue"><span class="swatch swatch-teal-dot"></span>Perim(conv)</span>
+            </div>
+          </div>
+          <div class="chart-wrap" id="chartCanvasWrap">
+            <canvas id="chartCanvas" aria-label="Convergence chart of length estimate over tosses"></canvas>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="formula-footer">
+      <div class="formula-text" id="formulaDisplay">
+        <span class="formula-eq"><span class="hat">L</span> = &pi;<em>R</em> &middot; (Crossings / Lines) <span class="formula-sep">|</span> <span class="hat">Hull</span> = 2&pi;<em>R</em> &middot; (Hits / Lines)</span>
+        <span class="formula-sub"><em>R</em> = 1.25 &middot; Single random line counts all crossings vs. 1-bit hit/miss</span>
+      </div>
+    </footer>
+    <div id="appTooltip" class="app-tooltip" role="tooltip" hidden></div>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
