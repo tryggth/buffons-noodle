@@ -12,16 +12,22 @@
     <header class="app-header">
       <div class="brand-group">
         <h1>Buffon’s Noodle &amp; Cauchy–Crofton Arc Length</h1>
-        <p class="subtitle">Live Geometric Probability Demo &middot; <em>Climbing Toward Arithmetic Tensor Geometry</em></p>
+        <p class="subtitle">Interactive Geometric Probability &amp; Integral Geometry Explorer</p>
       </div>
-      <div class="mode-switch" role="tablist" aria-label="Sampling mode">
-        <button type="button" class="mode-btn is-active" id="modeCroftonBtn" data-mode="crofton" role="tab" aria-selected="true">
-          <span class="mode-tag">Mode A</span>
-          <span class="mode-name">Random Lines (Cauchy–Crofton)</span>
-        </button>
-        <button type="button" class="mode-btn" id="modePlankBtn" data-mode="plank" role="tab" aria-selected="false">
-          <span class="mode-tag">Mode B</span>
-          <span class="mode-name">Plank Floor (Buffon)</span>
+      <div class="header-actions">
+        <div class="mode-switch" role="tablist" aria-label="Sampling mode">
+          <button type="button" class="mode-btn is-active" id="modeCroftonBtn" data-mode="crofton" role="tab" aria-selected="true">
+            <span class="mode-tag">Mode A</span>
+            <span class="mode-name">Random Lines (Cauchy–Crofton)</span>
+          </button>
+          <button type="button" class="mode-btn" id="modePlankBtn" data-mode="plank" role="tab" aria-selected="false">
+            <span class="mode-tag">Mode B</span>
+            <span class="mode-name">Plank Floor (Buffon)</span>
+          </button>
+        </div>
+        <button type="button" class="tour-launch-btn" id="startTourBtn" aria-label="Start 5-Act Interactive Walkthrough Tour">
+          <span class="tour-launch-icon" aria-hidden="true">?</span>
+          <span>5-Act Tour</span>
         </button>
       </div>
     </header>
@@ -31,25 +37,48 @@
         <div class="stage-toolbar">
           <div class="segmented-group" role="tablist" aria-label="Arena view">
             <button type="button" class="seg-btn is-active" id="view2dBtn" data-view="2d" role="tab" aria-selected="true">2D Drop Arena</button>
-            <button type="button" class="seg-btn" id="view3dBtn" data-view="3d" role="tab" aria-selected="false">3D Distribution</button>
+            <button type="button" class="seg-btn" id="view3dBtn" data-view="3d" role="tab" aria-selected="false">3D Crofton Mesa</button>
           </div>
-          <div class="stage-tools-group" id="stage2dTools">
-            <label class="checkbox-inline stage-check" for="showCoordsToggle" data-tooltip-key="toggle-coords">
-              <input type="checkbox" id="showCoordsToggle" checked>
-              <span>Show coordinates</span>
-            </label>
-          </div>
-          <div class="stage-tools-group" id="stage3dTools" hidden>
-            <div class="segmented-group" id="zModeToggle" role="group" aria-label="3D surface height">
-              <button type="button" class="seg-btn is-active" data-zmode="density" data-tooltip-key="zmode-density">Density <em>f</em></button>
-              <button type="button" class="seg-btn" data-zmode="crossings" data-tooltip-key="zmode-crossings">Crossings <em>n</em></button>
+          <div class="stage-toolbar-right">
+            <div class="stage-tools-group" id="stageSliceTools">
+              <div class="slice-controls" data-tooltip-key="toggle-slice">
+                <label class="checkbox-inline stage-check-bare" for="sliceToggle">
+                  <input type="checkbox" id="sliceToggle">
+                  <span>Slice &theta;</span>
+                </label>
+                <input type="range" id="sliceThetaSlider" min="0" max="180" step="1" value="60" aria-label="Slice angle theta in degrees">
+                <span class="slice-readout" id="sliceThetaReadout">60&deg;</span>
+              </div>
             </div>
-            <button type="button" class="action-btn action-btn-sm" id="reset3dViewBtn">Reset View</button>
+            <div class="stage-tools-group" id="stage2dTools">
+              <label class="checkbox-inline stage-check" for="showCoordsToggle" data-tooltip-key="toggle-coords">
+                <input type="checkbox" id="showCoordsToggle" checked>
+                <span>Show coordinates</span>
+              </label>
+            </div>
+            <div class="stage-tools-group" id="stageOrbitTools" hidden>
+              <button type="button" class="action-btn action-btn-sm" id="reset3dViewBtn">Reset View</button>
+            </div>
+          </div>
+        </div>
+        <div class="stage-subbar" id="stageSubbar" hidden>
+          <div class="stage-subrow" id="stage3dControls" hidden>
+            <div class="segmented-group" id="zModeToggle" role="group" aria-label="3D surface height">
+              <button type="button" class="seg-btn is-active" data-zmode="exact-n" data-tooltip-key="zmode-exact-n">Exact Mesa <em>n</em></button>
+              <button type="button" class="seg-btn" data-zmode="exact-hit" data-tooltip-key="zmode-exact-hit">1-Bit Hull</button>
+              <button type="button" class="seg-btn" data-zmode="crossings" data-tooltip-key="zmode-crossings">Sampled KDE</button>
+              <button type="button" class="seg-btn" data-zmode="density" data-tooltip-key="zmode-density">Uniform PDF <em>f</em></button>
+            </div>
+            <label class="checkbox-inline stage-check-sm" for="showBraidToggle" data-tooltip-key="toggle-braid">
+              <input type="checkbox" id="showBraidToggle" checked>
+              <span>Sine braid</span>
+            </label>
           </div>
         </div>
         <div class="canvas-stage" id="mainCanvasWrap">
           <canvas id="mainCanvas" aria-label="Interactive geometric probability canvas"></canvas>
           <div class="stage-hud stage-hud-left" id="stageInfoBadge">Cauchy–Crofton &middot; R = 1.25</div>
+          <div class="stage-hud stage-hud-below-left" id="sliceHudBadge" hidden></div>
           <div class="stage-hud stage-hud-right is-idle" id="lastTossBadge">Ready &mdash; press +1 Toss</div>
           <div class="stage-hud stage-hud-bottom-left" id="coordReadoutBadge" hidden></div>
           <div class="draw-prompt" id="drawPromptOverlay" hidden>
@@ -240,6 +269,47 @@
       </div>
     </footer>
     <div id="appTooltip" class="app-tooltip" role="tooltip" hidden></div>
+
+    <div id="tourOverlay" class="tour-overlay" hidden>
+      <svg class="tour-backdrop-svg" id="tourBackdropSvg" aria-hidden="true">
+        <defs>
+          <mask id="tourCutoutMask" maskUnits="userSpaceOnUse">
+            <rect id="tourMaskBg" x="0" y="0" width="100%" height="100%" fill="white"></rect>
+            <g id="tourMaskHoles"></g>
+          </mask>
+        </defs>
+        <rect id="tourBackdropRect" x="0" y="0" width="100%" height="100%" fill="rgba(27, 54, 93, 0.42)" mask="url(#tourCutoutMask)"></rect>
+      </svg>
+      <div id="tourCompanionsLayer" class="tour-companions-layer" aria-hidden="true"></div>
+      <div class="tour-spotlight" id="tourSpotlight" aria-hidden="true"></div>
+      <section id="tourPopover" class="tour-popover" role="dialog" aria-modal="false" aria-labelledby="tourTitle" aria-describedby="tourBody" tabindex="-1" hidden>
+        <div class="tour-arrow" id="tourArrow" aria-hidden="true"></div>
+        <div class="tour-popover-top">
+          <nav class="tour-act-bar" id="tourActBar" aria-label="Walkthrough acts">
+            <button type="button" class="tour-act-pill" data-tour-act="1">Act I</button>
+            <button type="button" class="tour-act-pill" data-tour-act="2">Act II</button>
+            <button type="button" class="tour-act-pill" data-tour-act="3">Act III</button>
+            <button type="button" class="tour-act-pill" data-tour-act="4">Act IV</button>
+            <button type="button" class="tour-act-pill" data-tour-act="5">Act V</button>
+          </nav>
+          <button type="button" class="tour-close-btn" id="tourCloseBtn" aria-label="Close tour">&times;</button>
+        </div>
+        <div class="tour-meta-row">
+          <span class="tour-step-badge" id="tourStepBadge">Act I &middot; Step 1 of 9</span>
+          <span class="tour-act-subtitle" id="tourActSubtitle">Two Random Numbers Make a Line</span>
+        </div>
+        <h2 class="tour-title" id="tourTitle"></h2>
+        <div class="tour-body" id="tourBody"></div>
+        <div class="tour-callout" id="tourCallout" hidden></div>
+        <div class="tour-footer">
+          <button type="button" class="tour-btn tour-btn-ghost" id="tourSkipBtn">Skip</button>
+          <div class="tour-nav-btns">
+            <button type="button" class="tour-btn tour-btn-secondary" id="tourPrevBtn">Back</button>
+            <button type="button" class="tour-btn tour-btn-primary" id="tourNextBtn">Next</button>
+          </div>
+        </div>
+      </section>
+    </div>
   </div>
 
   <script src="app.js" defer></script>

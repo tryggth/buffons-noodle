@@ -20,9 +20,17 @@ An interactive, zero-dependency web application for live demonstrations of **Buf
   - True length `L` and line-crossing checks always run on the identical polyline segment list, with zero discretization bias.
 - **2D Coordinate Interpretation Overlay**
   - Toggleable overlay on the latest (top) displayed line showing the normal angle `θ` (in degrees and `π`-radians), the signed perpendicular offset (`p`, `φ`, or `y`) from the origin (or reference plank), and the right-angle mark.
-- **Interactive 3D Distribution View**
-  - Switch between **2D Drop Arena** and a drag-to-orbit **3D Distribution** plot showing the actual generated coordinate pairs on the base plane (colored by `n = 0`, `n = 1–2`, `n ≥ 3`) beneath a smooth boundary-corrected 2D Gaussian kernel surface (`28 × 28` grid).
-  - Supports **Density `f(θ, p)`** (converging to the flat uniform plane `1 / Area`) and **Crossings `n(θ, p)`** (the Cauchy–Crofton integrand whose volume equals `2L`), plus a `Reset View` button.
+- **Interactive 3D Crofton Mesa & Live Angle Caliper**
+  - Switch between **2D Drop Arena** and a drag-to-orbit **3D Crofton Mesa** showing generated coordinate pairs on the floor beneath four selectable surfaces:
+    - **Exact Mesa `n`** — deterministic `64 × 56` terraced crossing-count surface (renders immediately at `N = 0`; volume equals `2L`).
+    - **1-Bit Hull** — `1[n ≥ 1]` ground-floor convex-hull slab showing upper star towers collapse onto the hull footprint.
+    - **Sampled KDE** — `36 × 36` empirical smoothed surface from Monte Carlo tosses.
+    - **Uniform PDF `f`** — boundary-corrected sampling density converging to the flat reference plane `1 / Area`.
+  - **Vertex Sine-Wave Braid** overlays each landmark vertex’s dual curve `p_k(θ) = x_k cos θ + y_k sin θ` across the `(θ, p)` floor.
+  - Persistent **Slice `θ` Angle Caliper** in the stage toolbar drags live in both **2D Drop Arena** (rotating parallel support lines) and **3D Crofton Mesa** (vertical cross-section plane), displaying `w(θ)` and `∫n dp` — demonstrating Barbier’s constant width `w(θ) = 1.000` on `Circle` and `Reuleaux △`.
+- **5-Act Interactive Walkthrough Tour (9 Steps)**
+  - Launch or replay anytime via **`? 5-Act Tour`** in the header; auto-opens on first visit (`localStorage` persisted, with `?notour=1` and `?tour=1` URL flags).
+  - Uses a non-blocking multi-cutout SVG spotlight mask, labeled companion rings, Act jump pills (`Act I`–`Act V`), and docked speech bubbles so referenced widgets stay visible and interactive — including a dedicated **Toss Panel** step and a hands-on **Freehand Drawing** step that keeps newly drawn sketches.
 - **Simulation Controls, Convergence Chart & Tooltips**
   - `+1 Toss`, `+10`, `+100`, `+1,000`, `Auto-Run` (with logarithmic speed slider from `2 /s` to `1,500 /s`), and `Reset Tosses` (clears simulation counters and plots without erasing a freehand drawing).
   - Uniform power-of-2 downsampled convergence chart plotting `L̂` (and `Hull̂` in Mode A) against exact reference lines across arbitrarily long runs.
@@ -41,18 +49,26 @@ No build step or dependencies are required — everything runs in pure HTML5 Can
 
   and visit `http://localhost:8000/`.
 
+Run the zero-dependency geometry & Monte Carlo engine unit tests with:
+
+```bash
+node test-engine.js
+```
+
 ### Keyboard Shortcuts
 
 - `Space` — Start / pause `Auto-Run`
 - `T` — `+1 Toss`
 - `R` — `Reset Tosses`
-- `Esc` — Dismiss an open hover/focus tooltip
+- `Esc` — Close walkthrough tour or dismiss an open hover/focus tooltip
+- `←` / `→` / `Enter` — Navigate steps when the 5-Act Tour is open
 
 ## Repository Layout
 
-- `index.html` — Layout, controls, canvas containers, and inline SVG favicon
-- `styles.css` — Academic palette, projector-friendly typography, tooltips, and responsive grid
-- `app.js` — Geometry/sampling engine, 2D coordinate overlay, 3D orbit renderer, and UI controller
+- `index.html` — Layout, controls, SVG tour spotlight, canvas containers, and inline SVG favicon
+- `styles.css` — Academic palette, projector-friendly typography, tooltips, tour styling, and responsive grid
+- `app.js` — Geometry/sampling engine, 2D coordinate overlay, 3D Crofton Mesa renderer, 5-Act Tour, and UI controller
+- `test-engine.js` — Node unit tests for exact geometry, Crofton mesa integrals, Barbier caliper width, and Monte Carlo convergence
 - `docs/buffons-noodle-context-and-pioneers.pdf` — Brief companion slide PDF (historical context and pioneers)
 
 ## Notes

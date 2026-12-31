@@ -403,8 +403,21 @@
     };
   }
 
-  const DIST_GRID_SIZE = 28;
+  const DIST_GRID_SIZE = 36;
   const MAX_STORED_SAMPLES = 40000;
+  const EXACT_MESA_GU = 64;
+  const EXACT_MESA_GV = 56;
+
+  const BRAID_PALETTE = [
+    '#C85A32', // terracotta
+    '#1E7F74', // steinteal
+    '#1B365D', // inknavy
+    '#B45309', // amber
+    '#7B4B94', // plum
+    '#2A7B50', // forest
+    '#4A6FA5', // steelblue
+    '#9E3B5B'  // berry
+  ];
 
   function getCoordDomain(mode, perspective, D, R) {
     if (mode === 'crofton') {
@@ -562,7 +575,7 @@
 
     const sigma = typeof overrideSigma === 'number' && overrideSigma > 0
       ? overrideSigma
-      : (N < 60 ? 2.5 : N < 600 ? 1.9 : 1.45);
+      : (N < 80 ? 2.1 : N < 800 ? 1.5 : 1.15);
     const kernelObj = buildGaussianKernel(sigma);
 
     const smoothCount = convolve2D(tracker.countGrid, G, kernelObj);
@@ -617,12 +630,239 @@
     return top * (1 - ty) + bot * ty;
   }
 
+  function addIntervalToDiff(diff, Gv, vMin, dv, lo, hi, delta) {
+    if (hi <= lo) return;
+    let j0 = Math.ceil((lo - vMin) / dv - 0.5);
+    let j1 = Math.ceil((hi - vMin) / dv - 0.5);
+    if (j0 < 0) j0 = 0;
+    if (j1 > Gv) j1 = Gv;
+    if (j1 > j0) {
+      diff[j0] += delta;
+      diff[j1] -= delta;
+    }
+  }
+
+  function addPeriodicIntervalToDiff(diff, Gv, vMin, vMax, dv, D, lo, hi, delta) {
+    const span = hi - lo;
+    if (span <= 0) return;
+    const wraps = Math.floor(span / D);
+    if (wraps > 0) {
+      diff[0] += wraps * delta;
+      diff[Gv] -= wraps * delta;
+    }
+    const rem = span - wraps * D;
+    if (rem <= EPS) return;
+    const aRel = (((lo - vMin) % D) + D) % D;
+    const a = vMin + aRel;
+    const b = a + rem;
+    if (b <= vMax) {
+      addIntervalToDiff(diff, Gv, vMin, dv, a, b, delta);
+    } else {
+      addIntervalToDiff(diff, Gv, vMin, dv, a, vMax, delta);
+      addIntervalToDiff(diff, Gv, vMin, dv, vMin, vMin + (b - vMax), delta);
+    }
+  }
+
+  function computeExactMesa(geom, domain, mode, perspective, D, R, surfaceKind, optGu, optGv) {
+    const Gu = optGu || EXACT_MESA_GU;
+    const Gv = optGv || EXACT_MESA_GV;
+    const d = domain || getCoordDomain(mode, perspective, D, R);
+    const du = (d.uMax - d.uMin) / Gu;
+    const dv = (d.vMax - d.vMin) / Gv;
+    const values = new Float64Array(Gu * Gv);
+    const segs = geom && geom.segments ? geom.segments : [];
+    const diff = new Int32Array(Gv + 1);
+    const isHitOnly = surfaceKind === 'exact-hit';
+    let sum = 0;
+    let maxVal = 0;
+
+    for (let iu = 0; iu < Gu; iu += 1) {
+      const u = d.uMin + (iu + 0.5) * du;
+      const ct = Math.cos(u);
+      const st = Math.sin(u);
+      diff.fill(0);
+
+      for (let sIdx = 0; sIdx < segs.length; sIdx += 1) {
+        const s = segs[sIdx];
+        if (mode === 'crofton') {
+          const p1 = s.x1 * ct + s.y1 * st;
+          const p2 = s.x2 * ct + s.y2 * st;
+          addIntervalToDiff(diff, Gv, d.vMin, dv, Math.min(p1, p2), Math.max(p1, p2), 1);
+        } else if (perspective === 'toss-noodle') {
+          const y1 = s.x1 * st + s.y1 * ct;
+          const y2 = s.x2 * st + s.y2 * ct;
+          const yLo = Math.min(y1, y2);
+          const yHi = Math.max(y1, y2);
+          addPeriodicIntervalToDiff(diff, Gv, d.vMin, d.vMax, dv, D, -yHi, -yLo, 1);
+        } else {
+          const p1 = s.x1 * ct + s.y1 * st;
+          const p2 = s.x2 * ct + s.y2 * st;
+          addPeriodicIntervalToDiff(diff, Gv, d.vMin, d.vMax, dv, D, Math.min(p1, p2), Math.max(p1, p2), 1);
+        }
+      }
+
+      let acc = 0;
+      for (let iv = 0; iv < Gv; iv += 1) {
+        acc += diff[iv];
+        const v = isHitOnly ? (acc >= 1 ? 1 : 0) : (acc > 0 ? acc : 0);
+        values[iv * Gu + iu] = v;
+        sum += v;
+        if (v > maxVal) maxVal = v;
+      }
+    }
+
+    const volIntegral = sum * du * dv;
+    const estLength = mode === 'plank' && perspective === 'toss-noodle'
+      ? volIntegral * 0.25
+      : volIntegral * 0.5;
+    const estHull = mode === 'crofton' && isHitOnly ? volIntegral : null;
+
+    return {
+      Gu,
+      Gv,
+      values,
+      minVal: 0,
+      maxVal,
+      volIntegral,
+      estLength,
+      estHull,
+      domain: d,
+      surfaceKind
+    };
+  }
+
+  function getLandmarkVertices(presetId, geom) {
+    if (!geom || !geom.segments || geom.segments.length === 0) return [];
+    const s3 = Math.sqrt(3);
+    let raw = [];
+
+    if (presetId === 'needle') {
+      raw = [
+        { x: -0.5, y: 0, label: 'A' },
+        { x: 0.5, y: 0, label: 'B' }
+      ];
+    } else if (presetId === 'triangle' || presetId === 'reuleaux') {
+      raw = [
+        { x: 0, y: 1 / s3, label: 'A' },
+        { x: -0.5, y: -1 / (2 * s3), label: 'B' },
+        { x: 0.5, y: -1 / (2 * s3), label: 'C' }
+      ];
+    } else if (presetId === 'square') {
+      raw = [
+        { x: -0.5, y: -0.5, label: '1' },
+        { x: 0.5, y: -0.5, label: '2' },
+        { x: 0.5, y: 0.5, label: '3' },
+        { x: -0.5, y: 0.5, label: '4' }
+      ];
+    } else if (presetId === 'pentagram' || presetId === 'pentagram-full') {
+      const rOut = 1 / (2 * Math.sin(Math.PI / 5));
+      for (let k = 0; k < 5; k += 1) {
+        const ang = Math.PI / 2 + (k * 2 * Math.PI) / 5;
+        raw.push({ x: rOut * Math.cos(ang), y: rOut * Math.sin(ang), label: 'V' + (k + 1) });
+      }
+    } else if (presetId === 'circle') {
+      raw = [
+        { x: 0.5, y: 0, label: 'E' },
+        { x: 0, y: 0.5, label: 'N' },
+        { x: -0.5, y: 0, label: 'W' },
+        { x: 0, y: -0.5, label: 'S' }
+      ];
+    } else if (geom.hull && geom.hull.length >= 2) {
+      const h = geom.hull;
+      const cap = 8;
+      if (h.length <= cap) {
+        raw = h.map((pt, i) => ({ x: pt.x, y: pt.y, label: String(i + 1) }));
+      } else {
+        for (let i = 0; i < cap; i += 1) {
+          const idx = Math.floor((i * h.length) / cap);
+          raw.push({ x: h[idx].x, y: h[idx].y, label: String(i + 1) });
+        }
+      }
+    }
+
+    return raw.map((pt, i) => ({
+      x: pt.x,
+      y: pt.y,
+      label: pt.label,
+      color: BRAID_PALETTE[i % BRAID_PALETTE.length]
+    }));
+  }
+
+  function computeAngleSlice(geom, theta, mode, perspective, D, R, optGv) {
+    const Gv = optGv || EXACT_MESA_GV;
+    const d = getCoordDomain(mode, perspective, D, R);
+    const dv = (d.vMax - d.vMin) / Gv;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const segs = geom && geom.segments ? geom.segments : [];
+    const diff = new Int32Array(Gv + 1);
+    let pMin = Infinity;
+    let pMax = -Infinity;
+    let sliceArea = 0;
+
+    for (let i = 0; i < segs.length; i += 1) {
+      const s = segs[i];
+      const p1 = s.x1 * ct + s.y1 * st;
+      const p2 = s.x2 * ct + s.y2 * st;
+      if (p1 < pMin) pMin = p1;
+      if (p2 < pMin) pMin = p2;
+      if (p1 > pMax) pMax = p1;
+      if (p2 > pMax) pMax = p2;
+
+      if (mode === 'crofton') {
+        const lo = Math.min(p1, p2);
+        const hi = Math.max(p1, p2);
+        sliceArea += hi - lo;
+        addIntervalToDiff(diff, Gv, d.vMin, dv, lo, hi, 1);
+      } else if (perspective === 'toss-noodle') {
+        const y1 = s.x1 * st + s.y1 * ct;
+        const y2 = s.x2 * st + s.y2 * ct;
+        const lo = Math.min(y1, y2);
+        const hi = Math.max(y1, y2);
+        sliceArea += hi - lo;
+        addPeriodicIntervalToDiff(diff, Gv, d.vMin, d.vMax, dv, D, -hi, -lo, 1);
+      } else {
+        const lo = Math.min(p1, p2);
+        const hi = Math.max(p1, p2);
+        sliceArea += hi - lo;
+        addPeriodicIntervalToDiff(diff, Gv, d.vMin, d.vMax, dv, D, lo, hi, 1);
+      }
+    }
+
+    if (!Number.isFinite(pMin)) {
+      pMin = 0;
+      pMax = 0;
+    }
+
+    const profile = new Float64Array(Gv);
+    let acc = 0;
+    let maxN = 0;
+    for (let iv = 0; iv < Gv; iv += 1) {
+      acc += diff[iv];
+      profile[iv] = acc > 0 ? acc : 0;
+      if (profile[iv] > maxN) maxN = profile[iv];
+    }
+
+    return {
+      theta,
+      domain: d,
+      pMin,
+      pMax,
+      width: Math.max(0, pMax - pMin),
+      sliceArea,
+      profile,
+      maxN
+    };
+  }
+
   const Engine = {
     BASE_VIEW_HALF,
     BASE_CROFTON_RADIUS,
     MIN_DRAW_STEP,
     DIST_GRID_SIZE,
     MAX_STORED_SAMPLES,
+    EXACT_MESA_GU,
+    EXACT_MESA_GV,
     PRESET_META,
     createPresetStrokes,
     chaikinOpenPass,
@@ -638,7 +878,10 @@
     createDistributionTracker,
     recordDistributionSample,
     computeSmoothSurface,
-    sampleSurfaceAt
+    sampleSurfaceAt,
+    computeExactMesa,
+    getLandmarkVertices,
+    computeAngleSlice
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -684,7 +927,10 @@
     multiStroke: false,
     stageView: '2d',           // '2d' | '3d'
     showCoords: true,
-    zMode: 'density',          // 'density' | 'crossings'
+    zMode: 'exact-n',          // 'exact-n' | 'exact-hit' | 'crossings' | 'density'
+    showBraid: true,
+    sliceEnabled: false,
+    sliceDeg: 60,
     camera: { yaw: DEFAULT_CAMERA.yaw, pitch: DEFAULT_CAMERA.pitch },
     isOrbiting: false,
     orbitPointerId: null,
@@ -748,16 +994,24 @@
     dom.mainCanvasWrap = document.getElementById('mainCanvasWrap');
     dom.mainCanvas = document.getElementById('mainCanvas');
     dom.stageInfoBadge = document.getElementById('stageInfoBadge');
+    dom.sliceHudBadge = document.getElementById('sliceHudBadge');
     dom.lastTossBadge = document.getElementById('lastTossBadge');
     dom.coordReadoutBadge = document.getElementById('coordReadoutBadge');
     dom.drawPromptOverlay = document.getElementById('drawPromptOverlay');
 
     dom.view2dBtn = document.getElementById('view2dBtn');
     dom.view3dBtn = document.getElementById('view3dBtn');
+    dom.stageSliceTools = document.getElementById('stageSliceTools');
     dom.stage2dTools = document.getElementById('stage2dTools');
-    dom.stage3dTools = document.getElementById('stage3dTools');
+    dom.stageOrbitTools = document.getElementById('stageOrbitTools');
+    dom.stageSubbar = document.getElementById('stageSubbar');
+    dom.stage3dControls = document.getElementById('stage3dControls');
     dom.showCoordsToggle = document.getElementById('showCoordsToggle');
     dom.zModeButtons = Array.from(document.querySelectorAll('[data-zmode]'));
+    dom.showBraidToggle = document.getElementById('showBraidToggle');
+    dom.sliceToggle = document.getElementById('sliceToggle');
+    dom.sliceThetaSlider = document.getElementById('sliceThetaSlider');
+    dom.sliceThetaReadout = document.getElementById('sliceThetaReadout');
     dom.reset3dViewBtn = document.getElementById('reset3dViewBtn');
 
     dom.readoutGrid = document.getElementById('readoutGrid');
@@ -787,6 +1041,27 @@
 
     dom.formulaDisplay = document.getElementById('formulaDisplay');
     dom.appTooltip = document.getElementById('appTooltip');
+
+    dom.startTourBtn = document.getElementById('startTourBtn');
+    dom.tourOverlay = document.getElementById('tourOverlay');
+    dom.tourBackdropSvg = document.getElementById('tourBackdropSvg');
+    dom.tourMaskBg = document.getElementById('tourMaskBg');
+    dom.tourMaskHoles = document.getElementById('tourMaskHoles');
+    dom.tourBackdropRect = document.getElementById('tourBackdropRect');
+    dom.tourCompanionsLayer = document.getElementById('tourCompanionsLayer');
+    dom.tourSpotlight = document.getElementById('tourSpotlight');
+    dom.tourPopover = document.getElementById('tourPopover');
+    dom.tourArrow = document.getElementById('tourArrow');
+    dom.tourActButtons = Array.from(document.querySelectorAll('[data-tour-act]'));
+    dom.tourCloseBtn = document.getElementById('tourCloseBtn');
+    dom.tourStepBadge = document.getElementById('tourStepBadge');
+    dom.tourActSubtitle = document.getElementById('tourActSubtitle');
+    dom.tourTitle = document.getElementById('tourTitle');
+    dom.tourBody = document.getElementById('tourBody');
+    dom.tourCallout = document.getElementById('tourCallout');
+    dom.tourSkipBtn = document.getElementById('tourSkipBtn');
+    dom.tourPrevBtn = document.getElementById('tourPrevBtn');
+    dom.tourNextBtn = document.getElementById('tourNextBtn');
 
     mainCtx = dom.mainCanvas.getContext('2d');
     chartCtx = dom.chartCanvas.getContext('2d');
@@ -975,11 +1250,51 @@
 
       case 'zmode-crossings':
         return {
-          title: '3D Crossing-Count Surface n(θ, p)',
+          title: '3D Sampled KDE n(θ, p)',
           tone: 'accent',
           lines: [
-            'Smoothed Nadaraya–Watson surface estimating the average intersection count <span class="tooltip-math tooltip-nowrap">n(γ, ℓ)</span> at each coordinate pair.',
-            'By the Cauchy–Crofton identity, the volume under this surface equals <span class="tooltip-math tooltip-nowrap">2 · L(γ)</span>.'
+            'Empirical smoothed Nadaraya–Watson surface estimating the average intersection count <span class="tooltip-math tooltip-nowrap">n(γ, ℓ)</span> directly from your Monte Carlo tosses.',
+            'As <span class="tooltip-math">N</span> grows, it converges to the crisp terraced <strong>Exact Mesa n</strong> (whose volume equals <span class="tooltip-math tooltip-nowrap">2 · L(γ)</span>).'
+          ]
+        };
+
+      case 'zmode-exact-n':
+        return {
+          title: 'Exact Terraced Mesa n(θ, p)',
+          tone: 'teal',
+          lines: [
+            'Deterministic <span class="tooltip-math tooltip-nowrap">64 × 56</span> exact crossing-count surface computed via an <span class="tooltip-math">O(1)</span>-per-segment difference-array sweep — renders immediately at <span class="tooltip-math">N = 0</span>.',
+            'Each integer terrace counts exactly how many times line <span class="tooltip-math tooltip-nowrap">ℓ<sub>θ,p</sub></span> intersects the curve (<span class="tooltip-math">0, 1, 2, 3, 4, …</span>). Total Crofton volume equals <span class="tooltip-math tooltip-nowrap">2 · L(γ)</span>.'
+          ]
+        };
+
+      case 'zmode-exact-hit':
+        return {
+          title: '1-Bit Hull Slab 1[n(θ, p) ≥ 1]',
+          tone: 'teal',
+          lines: [
+            'Shaves all upper stories <span class="tooltip-math">n &gt; 1</span> down to a single 1-story indicator slab marking every line that hits the curve at least once.',
+            'Compare <span class="tooltip-math">Full Pentagram</span>’s multi-story interior towers collapsing onto the exact same unit-pentagon slab as the outline — volume equals <span class="tooltip-math">Perim(conv)</span> for any connected curve.'
+          ]
+        };
+
+      case 'toggle-braid':
+        return {
+          title: 'Vertex Sine-Wave Braid',
+          tone: 'teal',
+          lines: [
+            'Each landmark point <span class="tooltip-math tooltip-nowrap">(x<sub>k</sub>, y<sub>k</sub>)</span> in the 2D arena becomes a dual sine wave <span class="tooltip-math tooltip-nowrap">p<sub>k</sub>(θ) = x<sub>k</sub> cos θ + y<sub>k</sub> sin θ</span> on the <span class="tooltip-math">(θ, p)</span> floor.',
+            'Where two sine waves cross, the corresponding line <span class="tooltip-math">ℓ<sub>θ,p</sub></span> passes straight through both vertices — defining the exact cliff edges of the mesa.'
+          ]
+        };
+
+      case 'toggle-slice':
+        return {
+          title: 'Interactive Angle-Slice Caliper',
+          tone: 'accent',
+          lines: [
+            'Draws parallel support caliper lines at normal angle <span class="tooltip-math">θ</span> in <strong>2D Drop Arena</strong> and cuts the matching vertical cross-section across the mesa in <strong>3D Crofton Mesa</strong>.',
+            'Watch <span class="tooltip-math">w(θ)</span> stay locked at <span class="tooltip-math">1.000</span> on both <span class="tooltip-math">Circle</span> and <span class="tooltip-math">Reuleaux △</span> (Barbier’s Theorem!).'
           ]
         };
 
@@ -1027,6 +1342,7 @@
   }
 
   function showTooltipFor(el) {
+    if (tourState.isOpen) return;
     if (!dom.appTooltip || !el) return;
     const key = el.getAttribute('data-tooltip-key');
     const spec = getTooltipSpec(key);
@@ -1140,6 +1456,9 @@
     resizeCanvas(dom.chartCanvas, chartCtx, dom.chartCanvasWrap, chartSize);
     renderMainCanvas();
     renderChartCanvas();
+    if (tourState.isOpen) {
+      scheduleTourPosition();
+    }
   }
 
   /* ---------- Simulation Logic ---------- */
@@ -1299,29 +1618,48 @@
   }
 
   function syncStageViewUi() {
-    const is3d = state.stageView === '3d';
-    dom.view2dBtn.classList.toggle('is-active', !is3d);
-    dom.view2dBtn.setAttribute('aria-selected', String(!is3d));
+    const view = state.stageView;
+    const is2d = view === '2d';
+    const is3d = !is2d;
+
+    dom.view2dBtn.classList.toggle('is-active', is2d);
+    dom.view2dBtn.setAttribute('aria-selected', String(is2d));
     dom.view3dBtn.classList.toggle('is-active', is3d);
     dom.view3dBtn.setAttribute('aria-selected', String(is3d));
-    dom.stage2dTools.hidden = is3d;
-    dom.stage3dTools.hidden = !is3d;
+
+    dom.stageSliceTools.hidden = false;
+    dom.stage2dTools.hidden = !is2d;
+    dom.stageOrbitTools.hidden = is2d;
+    dom.stageSubbar.hidden = is2d;
+    dom.stage3dControls.hidden = !is3d;
+
     document.body.classList.toggle('view-3d', is3d);
-    if (!is3d) {
+    document.body.classList.toggle('draw-mode', is2d && state.activePreset === 'freehand');
+    if (is2d) {
       state.isOrbiting = false;
       state.orbitPointerId = null;
       document.body.classList.remove('is-orbiting');
     }
+
     dom.zModeButtons.forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.zmode === state.zMode);
     });
+    dom.showBraidToggle.checked = state.showBraid;
+    dom.sliceToggle.checked = state.sliceEnabled;
+    dom.sliceThetaSlider.value = String(state.sliceDeg);
+    dom.sliceThetaReadout.textContent = state.sliceDeg + '°';
   }
 
   function setStageView(view) {
-    if (view === state.stageView) return;
-    state.stageView = view;
+    const next = view === '3d' ? '3d' : '2d';
+    if (next === state.stageView) return;
+    state.stageView = next;
     syncStageViewUi();
     updateReadouts(false);
+    if (next === '2d') {
+      resizeCanvas(dom.chartCanvas, chartCtx, dom.chartCanvasWrap, chartSize);
+      renderChartCanvas();
+    }
     renderMainCanvas();
   }
 
@@ -1342,7 +1680,7 @@
   function selectPreset(presetId) {
     state.activePreset = presetId;
     if (presetId === 'freehand') {
-      if (state.stageView === '3d') {
+      if (state.stageView !== '2d') {
         state.stageView = '2d';
         syncStageViewUi();
       }
@@ -1460,10 +1798,13 @@
     // Stage badges
     const domain = getCoordDomain(state.mode, state.perspective, state.D, R);
     if (state.stageView === '3d') {
-      const zLabel = state.zMode === 'density'
-        ? 'Density f(' + domain.uLabel + ', ' + domain.vLabel + ')'
-        : 'Crossings n(' + domain.uLabel + ', ' + domain.vLabel + ')';
-      dom.stageInfoBadge.textContent = '3D · ' + zLabel;
+      const zNames = {
+        'exact-n': 'Exact Mesa n(' + domain.uLabel + ', ' + domain.vLabel + ')',
+        'exact-hit': '1-Bit Hull 1[n ≥ 1]',
+        crossings: 'Sampled KDE n(' + domain.uLabel + ', ' + domain.vLabel + ')',
+        density: 'Uniform PDF f(' + domain.uLabel + ', ' + domain.vLabel + ')'
+      };
+      dom.stageInfoBadge.textContent = '3D · ' + (zNames[state.zMode] || zNames['exact-n']);
     } else if (state.mode === 'plank') {
       const pLabel = state.perspective === 'drop-floor' ? 'Drop Floor' : 'Toss Noodle';
       dom.stageInfoBadge.textContent = 'Plank Floor · D = ' + state.D.toFixed(2) + ' · ' + pLabel;
@@ -1473,12 +1814,25 @@
     dom.croftonRadiusReadout.textContent = 'R = ' + R.toFixed(2);
     dom.autoExpandBadge.hidden = !g.isExpanded;
 
+    // Slice caliper HUD pill (visible in 2D or 3D when Slice θ is enabled)
+    if (state.sliceEnabled && hasGeom) {
+      const thetaRad = (state.sliceDeg * Math.PI) / 180;
+      const sl = computeAngleSlice(g, thetaRad, state.mode, state.perspective, state.D, R, 56);
+      dom.sliceHudBadge.hidden = false;
+      dom.sliceHudBadge.textContent = 'Slice θ = ' + state.sliceDeg + '° · w(θ) = ' + sl.width.toFixed(3) + ' · ∫n dp = ' + sl.sliceArea.toFixed(3);
+    } else {
+      dom.sliceHudBadge.hidden = true;
+    }
+
     // Bottom-left coordinate / 3D summary pill
     if (state.stageView === '3d') {
       const nTotal = state.distTracker.totalCount;
       const shown = Math.min(nTotal, MAX_SCATTER_DRAW);
       dom.coordReadoutBadge.hidden = false;
-      if (nTotal === 0) {
+      if (state.zMode === 'exact-n' || state.zMode === 'exact-hit') {
+        const suffix = nTotal > 0 ? ' · ' + formatInt(nTotal) + ' pts' : ' · Exact 64×56 grid';
+        dom.coordReadoutBadge.textContent = 'Drag to rotate' + suffix;
+      } else if (nTotal === 0) {
         dom.coordReadoutBadge.textContent = '0 points · Drag to rotate';
       } else if (nTotal > shown) {
         dom.coordReadoutBadge.textContent = 'Showing ' + formatInt(shown) + ' of ' + formatInt(nTotal) + ' pts · Drag to rotate';
@@ -2205,36 +2559,8 @@
     return (uMax > Math.PI * 1.1 ? frac.toFixed(1) : frac.toFixed(2)) + 'π';
   }
 
-  function render3DCanvas() {
-    if (!mainCtx) return;
-    const ctx = mainCtx;
-    const w = mainSize.w;
-    const h = mainSize.h;
-    const tracker = state.distTracker;
-    const d = tracker.domain;
-    const N = tracker.totalCount;
-    const isDensity = state.zMode === 'density';
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = COLORS.surface;
-    ctx.fillRect(0, 0, w, h);
-
-    // Compute smooth surface
-    const surface = computeSmoothSurface(tracker, state.zMode);
-    const uniformH = surface.uniformHeight;
-    let zMax;
-    if (isDensity) {
-      zMax = N > 0 ? Math.max(uniformH * 1.9, surface.maxVal * 1.16) : uniformH * 2.0;
-    } else {
-      zMax = N > 0 ? Math.max(2, Math.ceil(surface.maxVal * 1.08)) : 4;
-    }
-    if (zMax <= 0) zMax = 1;
-
-    const toNormX = (u) => ((u - d.uMin) / (d.uMax - d.uMin)) * 2 - 1;
-    const toNormY = (v) => ((v - d.vMin) / (d.vMax - d.vMin)) * 2 - 1;
-    const toNormZ = (z) => Math.max(0, Math.min(1.08, z / zMax));
-
-    // Camera orthonormal basis
+  function createOrbitProjector(w, h, opts) {
+    const o = opts || {};
     const yaw = state.camera.yaw;
     const pitch = state.camera.pitch;
     const cyaw = Math.cos(yaw);
@@ -2242,12 +2568,12 @@
     const cp = Math.cos(pitch);
     const sp = Math.sin(pitch);
     const camDist = 4.6;
-    const boxScale = Math.min(w, h) * 0.258;
+    const boxScale = Math.min(w, h) * (o.boxScaleFactor || 0.256);
     const centerX = w * 0.505;
-    const centerY = h * 0.62;
-    const zScale = 1.28;
+    const centerY = h * (o.centerYFactor || 0.625);
+    const zScale = o.zScale || 1.28;
 
-    const project = (nx, ny, nz) => {
+    return function project(nx, ny, nz) {
       const zScaled = nz * zScale;
       const rx = nx * cyaw - ny * syaw;
       const ry = nx * syaw + ny * cyaw;
@@ -2261,8 +2587,9 @@
         camZ
       };
     };
+  }
 
-    // Draw base floor quad (z = 0)
+  function draw3DBoxFloorAndWalls(ctx, project) {
     const b00 = project(-1, -1, 0);
     const b10 = project(1, -1, 0);
     const b11 = project(1, 1, 0);
@@ -2280,7 +2607,6 @@
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    // Base grid lines
     ctx.strokeStyle = 'rgba(27, 54, 93, 0.08)';
     ctx.lineWidth = 1;
     for (let i = 1; i < 4; i += 1) {
@@ -2300,7 +2626,6 @@
     }
     ctx.restore();
 
-    // Determine the two back vertical walls (smallest camZ at midpoint)
     const walls = [
       { id: 'y-neg', mid: project(0, -1, 0.5).camZ, p0: [-1, -1], p1: [1, -1] },
       { id: 'y-pos', mid: project(0, 1, 0.5).camZ, p0: [-1, 1], p1: [1, 1] },
@@ -2327,7 +2652,6 @@
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      // Horizontal Z gridlines on back wall
       ctx.strokeStyle = 'rgba(27, 54, 93, 0.08)';
       for (let i = 1; i <= 4; i += 1) {
         const zf = i * 0.25;
@@ -2341,193 +2665,21 @@
       ctx.restore();
     });
 
-    // Plot actual generated coordinate pairs on base plane Z = 0
-    const stored = tracker.storedCount;
-    if (stored > 0) {
-      const step = Math.max(1, Math.ceil(stored / MAX_SCATTER_DRAW));
-      ctx.save();
-      for (let i = 0; i < stored; i += step) {
-        const u = tracker.samplesU[i];
-        const v = tracker.samplesV[i];
-        const n = tracker.samplesN[i];
-        const spPt = project(toNormX(u), toNormY(v), 0);
-        if (n === 0) {
-          ctx.fillStyle = 'rgba(107, 119, 133, 0.56)';
-        } else if (n <= 2) {
-          ctx.fillStyle = 'rgba(30, 127, 116, 0.72)';
-        } else {
-          ctx.fillStyle = 'rgba(200, 90, 50, 0.84)';
-        }
-        ctx.beginPath();
-        ctx.arc(spPt.x, spPt.y, stored > 600 ? 2.1 : 2.9, 0, 2 * Math.PI);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
+    return { walls, backWalls };
+  }
 
-    // In density mode, draw uniform reference plane perimeter at back walls first
-    const uNormZ = toNormZ(uniformH);
-    const drawUniformPerimeter = (subsetWalls, alpha) => {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(30, 127, 116, ' + alpha + ')';
-      ctx.lineWidth = 2.0;
-      ctx.setLineDash([6, 5]);
-      subsetWalls.forEach((wall) => {
-        const a = project(wall.p0[0], wall.p0[1], uNormZ);
-        const b = project(wall.p1[0], wall.p1[1], uNormZ);
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      });
-      ctx.restore();
-    };
-    if (isDensity) {
-      drawUniformPerimeter(backWalls, 0.82);
-    }
-
-    // Smooth shaded 3D surface (back-to-front painter's sort)
-    if (N > 0) {
-      const G = surface.G;
-      const vals = surface.values;
-      const pts = new Array(G * G);
-      for (let iv = 0; iv < G; iv += 1) {
-        const vNorm = ((iv + 0.5) / G) * 2 - 1;
-        for (let iu = 0; iu < G; iu += 1) {
-          const uNorm = ((iu + 0.5) / G) * 2 - 1;
-          const idx = iv * G + iu;
-          const zNorm = toNormZ(vals[idx]);
-          pts[idx] = {
-            ...project(uNorm, vNorm, zNorm),
-            wx: uNorm,
-            wy: vNorm,
-            wz: zNorm * zScale,
-            rawZ: vals[idx]
-          };
-        }
-      }
-
-      const colorMax = isDensity ? Math.max(uniformH * 1.4, surface.maxVal) : Math.max(2, surface.maxVal);
-      const colorMin = isDensity ? Math.min(surface.minVal, uniformH * 0.5) : 0;
-      const colorSpan = Math.max(1e-6, colorMax - colorMin);
-      const lightDir = [-0.45, -0.55, 0.70];
-      const lightLen = Math.hypot(lightDir[0], lightDir[1], lightDir[2]);
-      const lx = lightDir[0] / lightLen;
-      const ly = lightDir[1] / lightLen;
-      const lz = lightDir[2] / lightLen;
-
-      const quads = [];
-      for (let iv = 0; iv < G - 1; iv += 1) {
-        for (let iu = 0; iu < G - 1; iu += 1) {
-          const a = pts[iv * G + iu];
-          const b = pts[iv * G + (iu + 1)];
-          const c = pts[(iv + 1) * G + (iu + 1)];
-          const e = pts[(iv + 1) * G + iu];
-          const avgCamZ = (a.camZ + b.camZ + c.camZ + e.camZ) * 0.25;
-          const avgRawZ = (a.rawZ + b.rawZ + c.rawZ + e.rawZ) * 0.25;
-
-          // Surface normal for directional shading
-          const v1x = c.wx - a.wx;
-          const v1y = c.wy - a.wy;
-          const v1z = c.wz - a.wz;
-          const v2x = e.wx - b.wx;
-          const v2y = e.wy - b.wy;
-          const v2z = e.wz - b.wz;
-          let nx = v1y * v2z - v1z * v2y;
-          let ny = v1z * v2x - v1x * v2z;
-          let nz = v1x * v2y - v1y * v2x;
-          if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
-          const nLen = Math.hypot(nx, ny, nz) || 1;
-          const ndl = Math.max(0, (nx * lx + ny * ly + nz * lz) / nLen);
-          const shade = 0.78 + 0.30 * ndl;
-
-          const tCol = isDensity
-            ? (avgRawZ - colorMin) / colorSpan
-            : Math.min(1, avgRawZ / colorSpan);
-          const rgb = surfaceColorRamp(tCol);
-          const r = Math.min(255, Math.round(rgb[0] * shade));
-          const g = Math.min(255, Math.round(rgb[1] * shade));
-          const bl = Math.min(255, Math.round(rgb[2] * shade));
-
-          quads.push({ a, b, c, e, avgCamZ, fill: 'rgba(' + r + ',' + g + ',' + bl + ',0.78)' });
-        }
-      }
-
-      quads.sort((q1, q2) => q1.avgCamZ - q2.avgCamZ);
-      ctx.save();
-      ctx.strokeStyle = 'rgba(27, 54, 93, 0.16)';
-      ctx.lineWidth = 0.7;
-      for (let i = 0; i < quads.length; i += 1) {
-        const q = quads[i];
-        ctx.beginPath();
-        ctx.moveTo(q.a.x, q.a.y);
-        ctx.lineTo(q.b.x, q.b.y);
-        ctx.lineTo(q.c.x, q.c.y);
-        ctx.lineTo(q.e.x, q.e.y);
-        ctx.closePath();
-        ctx.fillStyle = q.fill;
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // Front uniform reference perimeter edges drawn cleanly over surface
-    if (isDensity) {
-      drawUniformPerimeter([walls[2], walls[3]], 0.52);
-    }
-
-    // Latest generated sample drop-pin (floor ring -> vertical pin -> surface dot)
-    if (tracker.lastSample && N > 0) {
-      const ls = tracker.lastSample;
-      const nx = toNormX(ls.u);
-      const ny = toNormY(ls.v);
-      const surfZ = sampleSurfaceAt(surface, ls.u, ls.v);
-      const fPt = project(nx, ny, 0);
-      const sPt = project(nx, ny, toNormZ(surfZ));
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(fPt.x, fPt.y, 6.2, 0, 2 * Math.PI);
-      ctx.strokeStyle = COLORS.accent;
-      ctx.lineWidth = 2.0;
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = COLORS.accent;
-      ctx.lineWidth = 2.0;
-      ctx.moveTo(fPt.x, fPt.y);
-      ctx.lineTo(sPt.x, sPt.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.beginPath();
-      ctx.arc(sPt.x, sPt.y, 8.5, 0, 2 * Math.PI);
-      ctx.fillStyle = 'rgba(200, 90, 50, 0.25)';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(sPt.x, sPt.y, 4.8, 0, 2 * Math.PI);
-      ctx.fillStyle = COLORS.accent;
-      ctx.fill();
-      ctx.strokeStyle = '#FFFDF9';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Dynamic front edges for X (θ) and Y (p/φ/y) ticks & titles
+  function draw3DBoxAxes(ctx, project, w, domain, zMax, zLabel, zDecimals, zTicksCount) {
+    const fontFamily = getComputedStyle(document.body).fontFamily;
+    const centerX = w * 0.505;
     const xFrontY = project(0, -1, 0).camZ >= project(0, 1, 0).camZ ? -1 : 1;
     const yFrontX = project(-1, 0, 0).camZ >= project(1, 0, 0).camZ ? -1 : 1;
-    const fontFamily = getComputedStyle(document.body).fontFamily;
 
     ctx.save();
     ctx.font = '600 11px ' + fontFamily;
-    ctx.fillStyle = COLORS.muted;
     ctx.strokeStyle = COLORS.ink;
     ctx.lineWidth = 1.6;
 
-    // θ axis edge
+    // θ axis
     const xA = project(-1, xFrontY, 0);
     const xB = project(1, xFrontY, 0);
     ctx.beginPath();
@@ -2542,7 +2694,7 @@
       ctx.fillStyle = COLORS.muted;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(formatUTick(d.uMin + f * (d.uMax - d.uMin), d.uMax), out.x + (i === 0 ? 4 : 0), out.y + 6);
+      ctx.fillText(formatUTick(domain.uMin + f * (domain.uMax - domain.uMin), domain.uMax), out.x + (i === 0 ? 4 : 0), out.y + 6);
       ctx.beginPath();
       ctx.moveTo(tk.x, tk.y);
       ctx.lineTo((tk.x + out.x) * 0.5, (tk.y + out.y) * 0.5);
@@ -2555,7 +2707,7 @@
     ctx.textBaseline = 'top';
     ctx.fillText('Angle θ', xMid.x, xMid.y + 4);
 
-    // v (p / φ / y) axis edge
+    // v (p / φ / y) axis
     const yA = project(yFrontX, -1, 0);
     const yB = project(yFrontX, 1, 0);
     ctx.beginPath();
@@ -2566,7 +2718,7 @@
     for (let i = 0; i <= 2; i += 1) {
       const f = i / 2;
       const ny = f * 2 - 1;
-      const vVal = d.vMin + f * (d.vMax - d.vMin);
+      const vVal = domain.vMin + f * (domain.vMax - domain.vMin);
       const tk = project(yFrontX, ny, 0);
       const out = project(yFrontX * 1.14, ny, 0);
       ctx.fillStyle = COLORS.muted;
@@ -2583,10 +2735,10 @@
     ctx.fillStyle = COLORS.ink;
     ctx.textAlign = yMid.x >= centerX ? 'left' : 'right';
     ctx.textBaseline = 'middle';
-    const vTitle = d.vLabel === 'p' ? 'Offset p' : (d.vLabel === 'φ' ? 'Phase φ' : 'Shift y');
+    const vTitle = domain.vLabel === 'p' ? 'Offset p' : (domain.vLabel === 'φ' ? 'Phase φ' : 'Shift y');
     ctx.fillText(vTitle, yMid.x, yMid.y);
 
-    // Z vertical axis on leftmost vertical corner of the box
+    // Z vertical axis on leftmost corner
     const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
     let zCorner = corners[0];
     let minSx = project(zCorner[0], zCorner[1], 0).x;
@@ -2605,14 +2757,16 @@
     ctx.stroke();
 
     ctx.font = '600 11px ' + fontFamily;
-    const zTicks = isDensity ? 4 : Math.min(6, Math.max(2, Math.round(zMax)));
+    const zTicks = zTicksCount || 4;
     for (let i = 0; i <= zTicks; i += 1) {
       const zf = i / zTicks;
       const ptZ = project(zCorner[0], zCorner[1], zf);
       ctx.fillStyle = COLORS.muted;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(isDensity ? (zf * zMax).toFixed(2) : String(Math.round(zf * zMax * 10) / 10), ptZ.x - 9, ptZ.y - (i === 0 ? 4 : 0));
+      const val = zf * zMax;
+      const txt = zDecimals > 0 ? val.toFixed(zDecimals) : String(Math.round(val * 10) / 10);
+      ctx.fillText(txt, ptZ.x - 9, ptZ.y - (i === 0 ? 4 : 0));
       ctx.beginPath();
       ctx.moveTo(ptZ.x, ptZ.y);
       ctx.lineTo(ptZ.x - 4, ptZ.y);
@@ -2622,10 +2776,526 @@
     ctx.fillStyle = COLORS.ink;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(isDensity ? 'Density f' : 'Crossings n', zTop.x + 8, zTop.y - 10);
+    ctx.fillText(zLabel, zTop.x + 12, zTop.y - 10);
+    ctx.restore();
+    return corners;
+  }
+
+  function drawSineBraid3D(ctx, project, domain, landmarks, mode, perspective, D, zHeightNorm, alpha) {
+    if (!landmarks || landmarks.length === 0) return;
+    const steps = 96;
+    const toNormX = (u) => ((u - domain.uMin) / (domain.uMax - domain.uMin)) * 2 - 1;
+    const toNormY = (v) => ((v - domain.vMin) / (domain.vMax - domain.vMin)) * 2 - 1;
+    const isPeriodic = mode === 'plank';
+    const fontFamily = getComputedStyle(document.body).fontFamily;
+
+    ctx.save();
+    ctx.globalAlpha = alpha === undefined ? 0.92 : alpha;
+    ctx.lineWidth = 2.0;
+
+    for (let k = 0; k < landmarks.length; k += 1) {
+      const lm = landmarks[k];
+      ctx.strokeStyle = lm.color;
+      ctx.beginPath();
+      let penDown = false;
+      let prevV = null;
+      let firstPt = null;
+
+      for (let i = 0; i <= steps; i += 1) {
+        const u = domain.uMin + (i / steps) * (domain.uMax - domain.uMin);
+        let v;
+        if (isPeriodic && perspective === 'toss-noodle') {
+          const yRot = lm.x * Math.sin(u) + lm.y * Math.cos(u);
+          v = (((-yRot - domain.vMin) % D) + D) % D + domain.vMin;
+        } else if (isPeriodic) {
+          const pRaw = lm.x * Math.cos(u) + lm.y * Math.sin(u);
+          v = (((pRaw - domain.vMin) % D) + D) % D + domain.vMin;
+        } else {
+          v = lm.x * Math.cos(u) + lm.y * Math.sin(u);
+        }
+
+        const inBounds = v >= domain.vMin - 1e-6 && v <= domain.vMax + 1e-6;
+        const wrapped = isPeriodic && prevV !== null && Math.abs(v - prevV) > D * 0.45;
+        if (!inBounds || wrapped) {
+          penDown = false;
+        } else {
+          const clampedV = Math.max(domain.vMin, Math.min(domain.vMax, v));
+          const pt = project(toNormX(u), toNormY(clampedV), zHeightNorm || 0.002);
+          if (!penDown) {
+            ctx.moveTo(pt.x, pt.y);
+            penDown = true;
+            if (!firstPt) firstPt = pt;
+          } else {
+            ctx.lineTo(pt.x, pt.y);
+          }
+        }
+        prevV = v;
+      }
+      ctx.stroke();
+
+      if (firstPt && lm.label && (zHeightNorm || 0) < 0.02) {
+        ctx.save();
+        ctx.font = '700 10.5px ' + fontFamily;
+        ctx.fillStyle = lm.color;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lm.label, firstPt.x - 4, firstPt.y);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawSlicePlane3D(ctx, project, domain, theta, profile, zMax, color) {
+    const toNormX = (u) => ((u - domain.uMin) / (domain.uMax - domain.uMin)) * 2 - 1;
+    const toNormZ = (z) => Math.max(0, Math.min(1.06, z / zMax));
+    const clampedU = Math.max(domain.uMin, Math.min(domain.uMax, theta));
+    const nx = toNormX(clampedU);
+
+    // Translucent glass cutting plane
+    const c0 = project(nx, -1, 0);
+    const c1 = project(nx, 1, 0);
+    const c2 = project(nx, 1, 1);
+    const c3 = project(nx, -1, 1);
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(c0.x, c0.y);
+    ctx.lineTo(c1.x, c1.y);
+    ctx.lineTo(c2.x, c2.y);
+    ctx.lineTo(c3.x, c3.y);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(200, 90, 50, 0.09)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(200, 90, 50, 0.65)';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
     ctx.restore();
 
-    // Uniform reference label pill in density mode
+    // Terraced cross-section profile
+    if (profile && profile.length > 0) {
+      const Gv = profile.length;
+      ctx.save();
+      ctx.beginPath();
+      const baseStart = project(nx, -1, 0);
+      ctx.moveTo(baseStart.x, baseStart.y);
+      for (let iv = 0; iv < Gv; iv += 1) {
+        const y0 = (iv / Gv) * 2 - 1;
+        const y1 = ((iv + 1) / Gv) * 2 - 1;
+        const nz = toNormZ(profile[iv]);
+        const pa = project(nx, y0, nz);
+        const pb = project(nx, y1, nz);
+        ctx.lineTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+      }
+      const baseEnd = project(nx, 1, 0);
+      ctx.lineTo(baseEnd.x, baseEnd.y);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(200, 90, 50, 0.34)';
+      ctx.fill();
+      ctx.strokeStyle = color || COLORS.accent;
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function exactLevelColor(val) {
+    if (val <= 0.01) return [238, 229, 211];
+    if (val < 1.5) return [92, 180, 169];   // 1: soft steinteal
+    if (val < 2.5) return [30, 127, 116];   // 2: rich steinteal
+    if (val < 3.5) return [214, 152, 58];   // 3: warm amber-gold
+    if (val < 5.0) return [200, 90, 50];    // 4: terracotta
+    return [148, 49, 28];                   // 5+: deep brick
+  }
+
+  function pushPrismFaces(faceList, project, Gu, Gv, topGrid, botGrid, zMax, colorFn, alpha, strokeColor) {
+    const toNormZ = (z) => Math.max(0, Math.min(1.06, z / zMax));
+    const du = 2 / Gu;
+    const dv = 2 / Gv;
+
+    const shadeRgb = (rgb, factor) => [
+      Math.min(255, Math.round(rgb[0] * factor)),
+      Math.min(255, Math.round(rgb[1] * factor)),
+      Math.min(255, Math.round(rgb[2] * factor))
+    ];
+    const rgbaStr = (rgb, a) => 'rgba(' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a + ')';
+
+    for (let iv = 0; iv < Gv; iv += 1) {
+      const y0 = -1 + iv * dv;
+      const y1 = y0 + dv;
+      for (let iu = 0; iu < Gu; iu += 1) {
+        const idx = iv * Gu + iu;
+        const hTop = topGrid[idx];
+        const hBot = botGrid ? botGrid[idx] : 0;
+        if (hTop - hBot <= 1e-4) continue;
+
+        const x0 = -1 + iu * du;
+        const x1 = x0 + du;
+        const zT = toNormZ(hTop);
+        const zB = toNormZ(hBot);
+        const baseRgb = colorFn(hTop, hBot, iu, iv);
+
+        // Top face
+        const t0 = project(x0, y0, zT);
+        const t1 = project(x1, y0, zT);
+        const t2 = project(x1, y1, zT);
+        const t3 = project(x0, y1, zT);
+        const topRgb = shadeRgb(baseRgb, 1.05);
+        faceList.push({
+          pts: [t0, t1, t2, t3],
+          camZ: (t0.camZ + t1.camZ + t2.camZ + t3.camZ) * 0.25,
+          fill: rgbaStr(topRgb, alpha),
+          stroke: strokeColor
+        });
+
+        // Exposed vertical cliff faces against neighbors
+        const neighbors = [
+          { di: -1, dj: 0, e0: [x0, y0], e1: [x0, y1], shade: 0.78 },
+          { di: 1, dj: 0, e0: [x1, y0], e1: [x1, y1], shade: 0.86 },
+          { di: 0, dj: -1, e0: [x0, y0], e1: [x1, y0], shade: 0.72 },
+          { di: 0, dj: 1, e0: [x0, y1], e1: [x1, y1], shade: 0.90 }
+        ];
+        for (let k = 0; k < 4; k += 1) {
+          const nb = neighbors[k];
+          const ni = iu + nb.di;
+          const nj = iv + nb.dj;
+          let nbrTop = hBot;
+          if (ni >= 0 && ni < Gu && nj >= 0 && nj < Gv) {
+            const nIdx = nj * Gu + ni;
+            const nTop = topGrid[nIdx];
+            const nBot = botGrid ? botGrid[nIdx] : 0;
+            if (nTop - nBot > 1e-4) {
+              nbrTop = Math.max(hBot, Math.min(hTop, nTop));
+            }
+          }
+          if (hTop - nbrTop > 1e-4) {
+            const zn = toNormZ(nbrTop);
+            const p0 = project(nb.e0[0], nb.e0[1], zn);
+            const p1 = project(nb.e1[0], nb.e1[1], zn);
+            const p2 = project(nb.e1[0], nb.e1[1], zT);
+            const p3 = project(nb.e0[0], nb.e0[1], zT);
+            faceList.push({
+              pts: [p0, p1, p2, p3],
+              camZ: (p0.camZ + p1.camZ + p2.camZ + p3.camZ) * 0.25,
+              fill: rgbaStr(shadeRgb(baseRgb, nb.shade), Math.min(1, alpha + 0.08)),
+              stroke: strokeColor
+            });
+          }
+        }
+      }
+    }
+  }
+
+  function flushFaces(ctx, faceList) {
+    faceList.sort((a, b) => a.camZ - b.camZ);
+    ctx.save();
+    for (let i = 0; i < faceList.length; i += 1) {
+      const f = faceList[i];
+      ctx.beginPath();
+      ctx.moveTo(f.pts[0].x, f.pts[0].y);
+      ctx.lineTo(f.pts[1].x, f.pts[1].y);
+      ctx.lineTo(f.pts[2].x, f.pts[2].y);
+      ctx.lineTo(f.pts[3].x, f.pts[3].y);
+      ctx.closePath();
+      ctx.fillStyle = f.fill;
+      ctx.fill();
+      if (f.stroke) {
+        ctx.strokeStyle = f.stroke;
+        ctx.lineWidth = 0.45;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawScatterOnFloor3D(ctx, project, tracker, domain) {
+    const stored = tracker.storedCount;
+    if (stored <= 0) return;
+    const toNormX = (u) => ((u - domain.uMin) / (domain.uMax - domain.uMin)) * 2 - 1;
+    const toNormY = (v) => ((v - domain.vMin) / (domain.vMax - domain.vMin)) * 2 - 1;
+    const step = Math.max(1, Math.ceil(stored / MAX_SCATTER_DRAW));
+    ctx.save();
+    for (let i = 0; i < stored; i += step) {
+      const u = tracker.samplesU[i];
+      const v = tracker.samplesV[i];
+      const n = tracker.samplesN[i];
+      const spPt = project(toNormX(u), toNormY(v), 0);
+      if (n === 0) {
+        ctx.fillStyle = 'rgba(107, 119, 133, 0.56)';
+      } else if (n <= 2) {
+        ctx.fillStyle = 'rgba(30, 127, 116, 0.72)';
+      } else {
+        ctx.fillStyle = 'rgba(200, 90, 50, 0.84)';
+      }
+      ctx.beginPath();
+      ctx.arc(spPt.x, spPt.y, stored > 600 ? 2.1 : 2.8, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function draw2DSliceCaliper(ctx, viewHalf) {
+    if (!state.sliceEnabled || state.geometry.segments.length === 0 || state.isDrawing) return;
+    const theta = (state.sliceDeg * Math.PI) / 180;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const sl = computeAngleSlice(state.geometry, theta, state.mode, state.perspective, state.D, state.geometry.boundingRadius, 32);
+
+    // Parallel support caliper lines at pMin and pMax
+    drawLineNormalToScreen(ctx, theta, sl.pMin, viewHalf, 'rgba(200, 90, 50, 0.82)', 2.0, [8, 5]);
+    drawLineNormalToScreen(ctx, theta, sl.pMax, viewHalf, 'rgba(200, 90, 50, 0.82)', 2.0, [8, 5]);
+
+    // Caliper bar offset tangentially outside the shape
+    const barOffset = Math.min(viewHalf * 0.88, Math.max(0.75, state.geometry.maxRadius + 0.16));
+    const tx = -st;
+    const ty = ct;
+    const aW = { x: sl.pMin * ct + tx * barOffset, y: sl.pMin * st + ty * barOffset };
+    const bW = { x: sl.pMax * ct + tx * barOffset, y: sl.pMax * st + ty * barOffset };
+    const aSc = worldToScreen(aW.x, aW.y, viewHalf);
+    const bSc = worldToScreen(bW.x, bW.y, viewHalf);
+
+    ctx.save();
+    ctx.strokeStyle = COLORS.accent;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(aSc.x, aSc.y);
+    ctx.lineTo(bSc.x, bSc.y);
+    ctx.stroke();
+    ctx.restore();
+
+    const angScreen = Math.atan2(bSc.y - aSc.y, bSc.x - aSc.x);
+    drawArrowHead(ctx, bSc.x, bSc.y, angScreen, COLORS.accent, 6.5);
+    drawArrowHead(ctx, aSc.x, aSc.y, angScreen + Math.PI, COLORS.accent, 6.5);
+
+    const midSc = worldToScreen(
+      (aW.x + bW.x) * 0.5 + tx * 0.12,
+      (aW.y + bW.y) * 0.5 + ty * 0.12,
+      viewHalf
+    );
+    drawPillLabel(ctx, midSc.x, midSc.y, 'w(' + state.sliceDeg + '°) = ' + sl.width.toFixed(3), {
+      border: COLORS.accent,
+      fg: COLORS.accent
+    });
+  }
+
+  function render3DCanvas() {
+    if (!mainCtx) return;
+    const ctx = mainCtx;
+    const w = mainSize.w;
+    const h = mainSize.h;
+    const tracker = state.distTracker;
+    const d = tracker.domain;
+    const N = tracker.totalCount;
+    const zMode = state.zMode;
+    const isExact = zMode === 'exact-n' || zMode === 'exact-hit';
+    const isDensity = zMode === 'density';
+    const fontFamily = getComputedStyle(document.body).fontFamily;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = COLORS.surface;
+    ctx.fillRect(0, 0, w, h);
+
+    const project = createOrbitProjector(w, h);
+    const { walls, backWalls } = draw3DBoxFloorAndWalls(ctx, project);
+
+    const toNormX = (u) => ((u - d.uMin) / (d.uMax - d.uMin)) * 2 - 1;
+    const toNormY = (v) => ((v - d.vMin) / (d.vMax - d.vMin)) * 2 - 1;
+
+    let zMax = 4;
+    let zLabel = 'Crossings n';
+    let zDecimals = 0;
+    let zTicksCount = 4;
+    let exactMesa = null;
+    let smoothSurface = null;
+    let uniformH = 1 / d.area;
+
+    if (isExact) {
+      exactMesa = computeExactMesa(state.geometry, d, state.mode, state.perspective, state.D, state.geometry.boundingRadius, zMode, EXACT_MESA_GU, EXACT_MESA_GV);
+      zMax = zMode === 'exact-hit' ? 2 : Math.max(2, Math.ceil(Math.max(1, exactMesa.maxVal) * 1.05));
+      zLabel = zMode === 'exact-hit' ? 'Hit 1[n ≥ 1]' : 'Exact Crossings n';
+      zTicksCount = Math.min(6, Math.max(2, zMax));
+    } else {
+      smoothSurface = computeSmoothSurface(tracker, zMode);
+      uniformH = smoothSurface.uniformHeight;
+      if (isDensity) {
+        zMax = N > 0 ? Math.max(uniformH * 1.9, smoothSurface.maxVal * 1.16) : uniformH * 2.0;
+        zLabel = 'Density f';
+        zDecimals = 2;
+        zTicksCount = 4;
+      } else {
+        zMax = N > 0 ? Math.max(2, Math.ceil(smoothSurface.maxVal * 1.08)) : 4;
+        zLabel = 'Sampled n';
+        zTicksCount = Math.min(6, Math.max(2, Math.round(zMax)));
+      }
+    }
+    const toNormZ = (z) => Math.max(0, Math.min(1.08, z / zMax));
+
+    // Draw actual Monte Carlo scatter dots on floor Z = 0
+    drawScatterOnFloor3D(ctx, project, tracker, d);
+
+    // Vertex sine-wave braid on the floor
+    if (state.showBraid) {
+      const landmarks = getLandmarkVertices(state.activePreset, state.geometry);
+      drawSineBraid3D(ctx, project, d, landmarks, state.mode, state.perspective, state.D, 0.004, 0.9);
+    }
+
+    // Back uniform reference line in density mode
+    const uNormZ = toNormZ(uniformH);
+    const drawUniformPerimeter = (subsetWalls, alpha) => {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(30, 127, 116, ' + alpha + ')';
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 5]);
+      subsetWalls.forEach((wall) => {
+        const a = project(wall.p0[0], wall.p0[1], uNormZ);
+        const b = project(wall.p1[0], wall.p1[1], uNormZ);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      });
+      ctx.restore();
+    };
+    if (isDensity) drawUniformPerimeter(backWalls, 0.82);
+
+    // Render 3D surface
+    if (isExact && exactMesa && state.geometry.segments.length > 0) {
+      const faceList = [];
+      pushPrismFaces(
+        faceList,
+        project,
+        exactMesa.Gu,
+        exactMesa.Gv,
+        exactMesa.values,
+        null,
+        zMax,
+        (hTop) => exactLevelColor(hTop),
+        0.82,
+        'rgba(27, 54, 93, 0.14)'
+      );
+      flushFaces(ctx, faceList);
+    } else if (!isExact && N > 0 && smoothSurface) {
+      const G = smoothSurface.G;
+      const vals = smoothSurface.values;
+      const pts = new Array(G * G);
+      const zScale = 1.28;
+      for (let iv = 0; iv < G; iv += 1) {
+        const vNorm = ((iv + 0.5) / G) * 2 - 1;
+        for (let iu = 0; iu < G; iu += 1) {
+          const uNorm = ((iu + 0.5) / G) * 2 - 1;
+          const idx = iv * G + iu;
+          const zNorm = toNormZ(vals[idx]);
+          pts[idx] = { ...project(uNorm, vNorm, zNorm), wx: uNorm, wy: vNorm, wz: zNorm * zScale, rawZ: vals[idx] };
+        }
+      }
+      const colorMax = isDensity ? Math.max(uniformH * 1.4, smoothSurface.maxVal) : Math.max(2, smoothSurface.maxVal);
+      const colorMin = isDensity ? Math.min(smoothSurface.minVal, uniformH * 0.5) : 0;
+      const colorSpan = Math.max(1e-6, colorMax - colorMin);
+      const quads = [];
+      for (let iv = 0; iv < G - 1; iv += 1) {
+        for (let iu = 0; iu < G - 1; iu += 1) {
+          const a = pts[iv * G + iu];
+          const b = pts[iv * G + (iu + 1)];
+          const c = pts[(iv + 1) * G + (iu + 1)];
+          const e = pts[(iv + 1) * G + iu];
+          const avgCamZ = (a.camZ + b.camZ + c.camZ + e.camZ) * 0.25;
+          const avgRawZ = (a.rawZ + b.rawZ + c.rawZ + e.rawZ) * 0.25;
+          const v1x = c.wx - a.wx; const v1y = c.wy - a.wy; const v1z = c.wz - a.wz;
+          const v2x = e.wx - b.wx; const v2y = e.wy - b.wy; const v2z = e.wz - b.wz;
+          let nx = v1y * v2z - v1z * v2y;
+          let ny = v1z * v2x - v1x * v2z;
+          let nz = v1x * v2y - v1y * v2x;
+          if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+          const nLen = Math.hypot(nx, ny, nz) || 1;
+          const ndl = Math.max(0, (nx * -0.45 + ny * -0.55 + nz * 0.70) / nLen);
+          const shade = 0.78 + 0.30 * ndl;
+          const tCol = isDensity ? (avgRawZ - colorMin) / colorSpan : Math.min(1, avgRawZ / colorSpan);
+          const rgb = surfaceColorRamp(tCol);
+          quads.push({
+            a, b, c, e, avgCamZ,
+            fill: 'rgba(' + Math.min(255, Math.round(rgb[0] * shade)) + ',' + Math.min(255, Math.round(rgb[1] * shade)) + ',' + Math.min(255, Math.round(rgb[2] * shade)) + ',0.78)'
+          });
+        }
+      }
+      quads.sort((q1, q2) => q1.avgCamZ - q2.avgCamZ);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(27, 54, 93, 0.14)';
+      ctx.lineWidth = 0.6;
+      for (let i = 0; i < quads.length; i += 1) {
+        const q = quads[i];
+        ctx.beginPath();
+        ctx.moveTo(q.a.x, q.a.y);
+        ctx.lineTo(q.b.x, q.b.y);
+        ctx.lineTo(q.c.x, q.c.y);
+        ctx.lineTo(q.e.x, q.e.y);
+        ctx.closePath();
+        ctx.fillStyle = q.fill;
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (isDensity) drawUniformPerimeter([walls[2], walls[3]], 0.52);
+
+    // Interactive angle-slice plane & cross-section profile
+    if (state.sliceEnabled && state.geometry.segments.length > 0) {
+      const sliceRad = (state.sliceDeg * Math.PI) / 180;
+      const sl = computeAngleSlice(state.geometry, sliceRad, state.mode, state.perspective, state.D, state.geometry.boundingRadius, EXACT_MESA_GV);
+      const prof = zMode === 'exact-hit' ? sl.profile.map((v) => (v >= 1 ? 1 : 0)) : sl.profile;
+      if (!isDensity) {
+        drawSlicePlane3D(ctx, project, d, sliceRad, prof, zMax, COLORS.accent);
+      } else {
+        drawSlicePlane3D(ctx, project, d, sliceRad, null, zMax, COLORS.accent);
+      }
+    }
+
+    // Latest generated sample drop-pin
+    if (tracker.lastSample && N > 0) {
+      const ls = tracker.lastSample;
+      const nx = toNormX(ls.u);
+      const ny = toNormY(ls.v);
+      let pinZ = 0;
+      if (isExact && exactMesa) {
+        const iu = Math.max(0, Math.min(exactMesa.Gu - 1, Math.floor(((ls.u - d.uMin) / (d.uMax - d.uMin)) * exactMesa.Gu)));
+        const iv = Math.max(0, Math.min(exactMesa.Gv - 1, Math.floor(((ls.v - d.vMin) / (d.vMax - d.vMin)) * exactMesa.Gv)));
+        pinZ = exactMesa.values[iv * exactMesa.Gu + iu];
+      } else if (smoothSurface) {
+        pinZ = sampleSurfaceAt(smoothSurface, ls.u, ls.v);
+      }
+      const fPt = project(nx, ny, 0);
+      const sPt = project(nx, ny, toNormZ(pinZ));
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(fPt.x, fPt.y, 6.2, 0, 2 * Math.PI);
+      ctx.strokeStyle = COLORS.accent;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = COLORS.accent;
+      ctx.lineWidth = 2.0;
+      ctx.moveTo(fPt.x, fPt.y);
+      ctx.lineTo(sPt.x, sPt.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(sPt.x, sPt.y, 8.5, 0, 2 * Math.PI);
+      ctx.fillStyle = 'rgba(200, 90, 50, 0.25)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(sPt.x, sPt.y, 4.8, 0, 2 * Math.PI);
+      ctx.fillStyle = COLORS.accent;
+      ctx.fill();
+      ctx.strokeStyle = '#FFFDF9';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const corners = draw3DBoxAxes(ctx, project, w, d, zMax, zLabel, zDecimals, zTicksCount);
+
     if (isDensity) {
       const uCornerRight = corners.reduce((best, c) =>
         project(c[0], c[1], 0).x > project(best[0], best[1], 0).x ? c : best
@@ -2638,16 +3308,22 @@
       });
     }
 
-    // Bottom-right compact scatter dot legend (opposite bottom-left point count badge)
+    // Bottom-right compact legend
     const legY = h - 22;
     ctx.save();
     ctx.font = '700 11.5px ' + fontFamily;
     ctx.textBaseline = 'middle';
-    const items = [
-      { label: 'n = 0', color: 'rgba(107, 119, 133, 0.78)' },
-      { label: 'n = 1–2', color: 'rgba(30, 127, 116, 0.9)' },
-      { label: 'n ≥ 3', color: COLORS.accent }
-    ];
+    const items = isExact
+      ? [
+          { label: 'n = 1', color: 'rgb(92,180,169)' },
+          { label: 'n = 2', color: 'rgb(30,127,116)' },
+          { label: 'n ≥ 3', color: COLORS.accent }
+        ]
+      : [
+          { label: 'n = 0', color: 'rgba(107, 119, 133, 0.78)' },
+          { label: 'n = 1–2', color: 'rgba(30, 127, 116, 0.9)' },
+          { label: 'n ≥ 3', color: COLORS.accent }
+        ];
     let lx = w - 16;
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const it = items[i];
@@ -2664,9 +3340,8 @@
     }
     ctx.restore();
 
-    // Empty-state prompt
-    if (N === 0) {
-      drawPillLabel(ctx, w * 0.5, h * 0.44, 'Run tosses to plot generated coordinates & 3D surface', {
+    if (!isExact && N === 0) {
+      drawPillLabel(ctx, w * 0.5, h * 0.44, 'Run tosses to plot empirical samples & KDE surface', {
         border: COLORS.border,
         fg: COLORS.muted,
         font: '600 13px ' + fontFamily
@@ -2699,7 +3374,6 @@
       } else {
         drawPlankBackgroundFixedHorizontal(ctx, viewHalf);
         drawScaleBarAndAxes(ctx, viewHalf);
-        // Ghost trail of prior tossed noodles
         for (let i = 0; i < state.tossedTrail.length; i += 1) {
           const alpha = 0.14 + 0.10 * i;
           drawStrokes(ctx, state.tossedTrail[i], viewHalf, COLORS.ink, 2.2, alpha);
@@ -2719,7 +3393,6 @@
       drawStrokes(ctx, g.strokes, viewHalf, COLORS.ink, 3.4, 1);
     }
 
-    // Active live freehand stroke while dragging
     if (state.isDrawing && state.currentRawStroke.length >= 2) {
       drawStrokes(ctx, [state.currentRawStroke], viewHalf, COLORS.accent, 3.6, 0.92);
       const startPt = worldToScreen(state.currentRawStroke[0].x, state.currentRawStroke[0].y, viewHalf);
@@ -2731,10 +3404,9 @@
       ctx.restore();
     }
 
-    // Geometric coordinate interpretation overlay for the latest (top) line
+    draw2DSliceCaliper(ctx, viewHalf);
     drawCoordinateOverlay(ctx, viewHalf);
 
-    // Crossing dots on top so they always pop
     if (state.lastTrial && state.lastTrial.points && state.lastTrial.points.length > 0 && !state.isDrawing) {
       drawCrossingDots(ctx, state.lastTrial.points, viewHalf);
     }
@@ -2970,6 +3642,840 @@
     }
   }
 
+  /* ---------- 5-Act Interactive Walkthrough Tour ---------- */
+
+  const TOUR_STORAGE_KEY = 'buffon_noodle_5act_tour_v1';
+  const TOUR_ACT_FIRST_STEP = { 1: 0, 2: 3, 3: 4, 4: 5, 5: 7 };
+  const TOUR_ACT_TITLES = {
+    1: 'Two Random Numbers Make a Line',
+    2: 'Changing Reference Frames',
+    3: 'Closed Loops & Barbier’s Constant Width',
+    4: 'Breaking Convexity & Broken Noodles',
+    5: 'Entering 3D (θ, p) Parameter Space'
+  };
+
+  const tourState = {
+    isOpen: false,
+    stepIndex: 0,
+    visitedSteps: new Set(),
+    savedFreehandStrokes: null,
+    drewDuringTour: false,
+    activeInteractiveEls: [],
+    activeInteractiveRects: [],
+    positionRaf: null,
+    returnFocusEl: null
+  };
+
+  function cloneStrokes(strokes) {
+    if (!Array.isArray(strokes)) return [];
+    return strokes.map((stroke) => stroke.map((pt) => ({ x: pt.x, y: pt.y })));
+  }
+
+  function isTourSeen() {
+    try {
+      return window.localStorage.getItem(TOUR_STORAGE_KEY) === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function markTourSeen() {
+    try {
+      window.localStorage.setItem(TOUR_STORAGE_KEY, '1');
+    } catch (_) {
+      /* ignore storage errors in restricted contexts */
+    }
+  }
+
+  function applyTourBaseState(cfg) {
+    stopAutoRun();
+    if (cfg.mode) state.mode = cfg.mode;
+    if (cfg.perspective) state.perspective = cfg.perspective;
+    if (typeof cfg.D === 'number') {
+      state.D = cfg.D;
+      dom.plankSpacingRange.value = cfg.D.toFixed(2);
+      dom.plankSpacingReadout.textContent = 'D = ' + cfg.D.toFixed(2);
+      dom.spacingButtons.forEach((btn) => {
+        btn.classList.toggle('is-active', Math.abs(Number(btn.dataset.spacing) - cfg.D) < 1e-6);
+      });
+    }
+    dom.perspectiveButtons.forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.perspective === state.perspective);
+    });
+
+    if (typeof cfg.showCoords === 'boolean') {
+      state.showCoords = cfg.showCoords;
+      dom.showCoordsToggle.checked = cfg.showCoords;
+    }
+    if (typeof cfg.showHull === 'boolean') {
+      state.showHull = cfg.showHull;
+      dom.showHullToggle.checked = cfg.showHull;
+    }
+    if (typeof cfg.sliceEnabled === 'boolean') {
+      state.sliceEnabled = cfg.sliceEnabled;
+      dom.sliceToggle.checked = cfg.sliceEnabled;
+    }
+    if (typeof cfg.sliceDeg === 'number') {
+      state.sliceDeg = cfg.sliceDeg;
+      dom.sliceThetaSlider.value = String(cfg.sliceDeg);
+      dom.sliceThetaReadout.textContent = cfg.sliceDeg + '°';
+    }
+    if (cfg.zMode) state.zMode = cfg.zMode;
+    if (typeof cfg.showBraid === 'boolean') {
+      state.showBraid = cfg.showBraid;
+      dom.showBraidToggle.checked = cfg.showBraid;
+    }
+    if (cfg.resetCamera) {
+      state.camera.yaw = DEFAULT_CAMERA.yaw;
+      state.camera.pitch = DEFAULT_CAMERA.pitch;
+    }
+    if (cfg.preset) {
+      state.activePreset = cfg.preset;
+      if (cfg.preset === 'freehand') {
+        state.geometry = buildGeometry(state.freehandStrokes);
+      } else {
+        state.geometry = buildGeometry(createPresetStrokes(cfg.preset));
+      }
+    }
+    if (cfg.stageView) {
+      state.stageView = cfg.stageView;
+    }
+    state.isDrawing = false;
+    state.currentRawStroke = [];
+    state.lockedViewHalf = null;
+
+    syncModeUi();
+    syncStageViewUi();
+    updatePresetUi();
+    resetTosses();
+  }
+
+  function firePreferredHitSingleToss(maxAttempts) {
+    if (state.geometry.segments.length === 0) return;
+    const tries = maxAttempts || 20;
+    const R = state.geometry.boundingRadius;
+    let chosen = null;
+    for (let i = 0; i < tries; i += 1) {
+      const res = runCroftonTrial(state.geometry, R, Math.random, true);
+      chosen = res;
+      if (res.hit) break;
+    }
+    if (!chosen) return;
+    state.totalTrials = 1;
+    state.totalCrossings = chosen.crossings;
+    state.totalHits = chosen.hit ? 1 : 0;
+    recordDistributionSample(state.distTracker, chosen.theta, chosen.p, chosen.crossings, Math.random);
+    state.lineTrail.push({ theta: chosen.theta, p: chosen.p, hit: chosen.hit });
+    state.lastTrial = chosen;
+    recordHistoryPoint();
+    updateReadouts(true);
+    renderMainCanvas();
+    renderChartCanvas();
+  }
+
+  const TOUR_STEPS = [
+    {
+      act: 1,
+      target: '#mainCanvasWrap',
+      preferredSide: 'right',
+      tone: 'accent',
+      companions: [
+        { selector: '.mode-switch', label: 'Setup: Mode A', interactive: false, badgePos: 'bottom-left' },
+        { selector: '#stage2dTools', label: 'Setup: Show coordinates', interactive: false, badgePos: 'top-right' }
+      ],
+      title: 'How Two Random Numbers Become a Line',
+      body: [
+        'In <span class="tour-ui-chip">Mode A</span>, each line is drawn from two uniform numbers: a normal angle <span class="tour-math">θ ∈ [0, π)</span> and a signed distance <span class="tour-math">p ∈ [−R, R]</span> from the origin, forming <span class="tour-math">x cos θ + y sin θ = p</span>.',
+        'With <span class="tour-ui-chip">Show coordinates</span> enabled, you see both coordinates drawn right on the <strong>Unit Needle</strong> — zero center bias, every orientation equally likely.'
+      ],
+      callout: '<strong>Next up:</strong> click <strong>Next</strong> to try the Toss Panel (or press <span class="tour-math">T</span> right now for another line).',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'crofton',
+          stageView: '2d',
+          preset: 'needle',
+          showCoords: true,
+          sliceEnabled: false,
+          showHull: false
+        });
+        firePreferredHitSingleToss(20);
+      }
+    },
+    {
+      act: 1,
+      target: '.sim-card',
+      preferredSide: 'top',
+      wide: true,
+      tone: 'accent',
+      companions: [
+        { selector: '#mainCanvasWrap', label: 'Live 2D Arena', interactive: false, badgePos: 'top-right' },
+        { selector: '#trialsCard', label: 'Toss Counter', interactive: false, badgePos: 'bottom-right' }
+      ],
+      title: 'The Toss Panel: One Throw or Thousands',
+      body: [
+        'Use <span class="tour-ui-chip">+1 Toss</span> (<span class="tour-math">T</span>) to inspect individual hits and glowing crossing dots, or launch quick Monte Carlo bursts with <span class="tour-ui-chip">+10</span>, <span class="tour-ui-chip">+100</span>, and <span class="tour-ui-chip">+1,000</span>.',
+        'Click <span class="tour-ui-chip">Auto-Run</span> (<span class="tour-math">Space</span>) and drag <span class="tour-ui-chip">Speed</span> up to <span class="tour-math">1,500 /s</span> to watch convergence smoothly, or press <span class="tour-ui-chip">Reset Tosses</span> (<span class="tour-math">R</span>) — which clears counters without erasing freehand art.'
+      ],
+      callout: '<strong>Try it live:</strong> click <span class="tour-ui-chip">+1 Toss</span> or <span class="tour-ui-chip">+100</span> right inside this spotlight and watch the arena and counter update.',
+      prepare: () => {
+        if (!(state.mode === 'crofton' && state.stageView === '2d' && state.activePreset === 'needle' && state.totalTrials >= 1)) {
+          applyTourBaseState({
+            mode: 'crofton',
+            stageView: '2d',
+            preset: 'needle',
+            showCoords: true,
+            sliceEnabled: false,
+            showHull: false
+          });
+          firePreferredHitSingleToss(20);
+        } else {
+          state.showCoords = true;
+          state.sliceEnabled = false;
+          state.showHull = false;
+          dom.showCoordsToggle.checked = true;
+          dom.sliceToggle.checked = false;
+          dom.showHullToggle.checked = false;
+          syncStageViewUi();
+          updateReadouts(false);
+          renderMainCanvas();
+          renderChartCanvas();
+        }
+      }
+    },
+    {
+      act: 1,
+      target: '#readoutGrid',
+      preferredSide: 'top',
+      tone: 'accent',
+      companions: [
+        { selector: '.chart-card', label: 'Live Convergence', interactive: false, badgePos: 'bottom-right' },
+        { selector: '[data-preset="needle"]', label: 'Preset: Unit Needle', interactive: false, badgePos: 'top-left' }
+      ],
+      title: 'Stick Length vs. Rubber-Band Hull',
+      body: [
+        'After 500+ throws on <span class="tour-ui-chip">Unit Needle</span> (<span class="tour-math">L = 1.0000</span>), compare the two live estimators side by side and watch the traces settle in <span class="tour-ui-chip">Live Convergence</span>.',
+        'Counting crossings drives <span class="tour-accent">Crofton <span class="hat">L</span> → 1.00</span>, while 1-bit hit-or-miss drives <span class="tour-teal">1-Bit <span class="hat">Hull</span> → 2.00</span> — a rubber band around a flat stick runs out one side and back the other!'
+      ],
+      callout: '<strong>Tip:</strong> after the tour, hover any card’s <span class="tour-ui-chip">i</span> badge for its exact formula tooltip.',
+      prepare: () => {
+        if (state.mode === 'crofton' && state.stageView === '2d' && state.activePreset === 'needle' && state.showCoords) {
+          const needed = Math.max(0, 500 - state.totalTrials);
+          if (needed > 0) runBatch(needed, false);
+        } else {
+          applyTourBaseState({
+            mode: 'crofton',
+            stageView: '2d',
+            preset: 'needle',
+            showCoords: true,
+            sliceEnabled: false,
+            showHull: false
+          });
+          runBatch(500, false);
+        }
+      }
+    },
+    {
+      act: 2,
+      target: '#modeSettingsCard',
+      dockOver: '.chart-card',
+      wide: true,
+      tone: 'teal',
+      companions: [
+        { selector: '#modePlankBtn', label: 'Active: Mode B', interactive: false, badgePos: 'bottom-right' },
+        { selector: '#mainCanvasWrap', label: 'Plank Arena', interactive: false, badgePos: 'top-right' },
+        { selector: '.sim-card', label: 'Toss Panel', interactive: true, badgePos: 'top-right' }
+      ],
+      title: 'Drop the Floor or Toss the Noodle',
+      body: [
+        '<span class="tour-ui-chip">Mode B</span> (Buffon’s Plank Floor) bundles an infinite parallel grid spaced by <span class="tour-math">D</span> into every throw, following <span class="tour-math"><span class="hat">L</span> = (πD / 2) · (Crossings / Tosses)</span>.',
+        'Whether you drop a rotated floor onto a fixed needle or toss a spinning needle onto fixed floorboards, both reference frames yield identical crossing statistics.'
+      ],
+      callout: '<strong>Try it live:</strong> toggle <span class="tour-ui-chip">Toss Noodle onto Floor</span>, switch spacing <span class="tour-math">D</span>, and click <span class="tour-ui-chip">+1 Toss</span> while watching the plank arena.',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'plank',
+          D: 0.50,
+          perspective: 'drop-floor',
+          stageView: '2d',
+          preset: 'needle',
+          showCoords: true,
+          sliceEnabled: false,
+          showHull: false
+        });
+        runBatch(5, true);
+        let guard = 0;
+        while (state.lastTrial && !state.lastTrial.hit && guard < 6) {
+          runBatch(1, true);
+          guard += 1;
+        }
+      }
+    },
+    {
+      act: 3,
+      target: '#stageSliceTools',
+      dockOver: '.chart-card',
+      wide: true,
+      tone: 'accent',
+      companions: [
+        { selector: '#mainCanvasWrap', label: 'Support Calipers w(θ)', interactive: false, badgePos: 'bottom-right' },
+        { selector: '[data-preset="reuleaux"]', label: 'Preset: Reuleaux △', interactive: true, badgePos: 'bottom-left' },
+        { selector: '[data-preset="circle"]', label: 'Compare: Circle', interactive: true, badgePos: 'top-right' }
+      ],
+      title: 'A Three-Cornered Curve with Perimeter π',
+      body: [
+        'The <span class="tour-ui-chip">Reuleaux △</span> is built from three circular arcs of radius <span class="tour-math">1</span>. Its corners look pointy, yet its parallel support calipers never widen or shrink.',
+        'Because directional width stays locked at <span class="tour-math">w(θ) = 1.000</span> — matching <span class="tour-ui-chip">Circle (d = 1)</span> at every angle — Cauchy–Crofton proves both curves share perimeter <span class="tour-math">π ≈ 3.1416</span> (<strong>Barbier’s Theorem</strong>).'
+      ],
+      callout: '<strong>Try it live:</strong> drag <span class="tour-ui-chip">Slice θ</span> and click between <span class="tour-ui-chip">Reuleaux △</span> and <span class="tour-ui-chip">Circle (d = 1)</span> — watch <span class="tour-math">w(θ)</span> stay locked at <span class="tour-math">1.000</span>.',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'crofton',
+          stageView: '2d',
+          preset: 'reuleaux',
+          showCoords: false,
+          sliceEnabled: true,
+          sliceDeg: 60,
+          showHull: false
+        });
+        runBatch(600, false);
+      }
+    },
+    {
+      act: 4,
+      target: '.chart-card',
+      preferredSide: 'top',
+      wide: true,
+      tone: 'accent',
+      companions: [
+        { selector: '#mainCanvasWrap', label: 'Pentagram + Hull', interactive: false, badgePos: 'top-right' },
+        { selector: '[data-preset="pentagram-full"]', label: 'Preset: Full Pentagram', interactive: false, badgePos: 'bottom-right' },
+        { selector: 'label[for="showHullToggle"]', label: 'Hull Overlay On', interactive: false, badgePos: 'top-right' }
+      ],
+      title: 'All Crossings vs. 1-Bit Hit-or-Miss',
+      body: [
+        'On <span class="tour-ui-chip">Full Pentagram</span> with the dashed hull overlay on, the two chart traces split decisively apart: counting every crossing pushes <span class="tour-accent"><span class="hat">L</span> → 5φ ≈ 8.09</span> as lines pierce <span class="tour-math">n = 2</span> or <span class="tour-math">4</span> segments at once.',
+        'Meanwhile <span class="tour-teal">1-Bit <span class="hat">Hull</span></span> locks onto <span class="tour-math">5.00</span> — blind to all five interior star chords tucked inside the outer pentagon.'
+      ],
+      callout: '<strong>Act IV Aha:</strong> the vertical gap between the terracotta and navy traces measures the hidden interior arc length!',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'crofton',
+          stageView: '2d',
+          preset: 'pentagram-full',
+          showCoords: true,
+          sliceEnabled: false,
+          showHull: true
+        });
+        runBatch(800, false);
+      }
+    },
+    {
+      act: 4,
+      target: '#mainCanvasWrap',
+      dockOver: '.chart-card',
+      wide: true,
+      tone: 'teal',
+      companions: [
+        { selector: '.shapes-card', label: 'Freehand & Broken-Noodle Tools', interactive: true, badgePos: 'top-right' },
+        { selector: '.sim-card', label: 'Toss Lines on Your Sketch', interactive: true, badgePos: 'top-right' },
+        { selector: '#readoutGrid', label: 'Live Length & Gap Check', interactive: false, badgePos: 'top-right' }
+      ],
+      title: 'Draw Your Own Freehand (or Broken!) Noodle',
+      body: [
+        'Sketch a curve directly on the spotlighted canvas, or check <span class="tour-ui-chip">Allow multiple strokes (broken noodle)</span> to draw two separate islands with an open gap between them.',
+        'Lines slipping through the empty gap push <span class="tour-teal">1-Bit <span class="hat">Hull</span></span> below <span class="tour-math">Perim(conv)</span> (<em>gap-sensitive!</em>), while full crossing counts <span class="tour-accent"><span class="hat">L</span></span> rely on linearity of expectation to measure <span class="tour-math">L₁ + L₂</span> regardless of position.'
+      ],
+      callout: '<strong>Hands-on:</strong> draw on the canvas, then click <span class="tour-ui-chip">+100</span> or <span class="tour-ui-chip">Auto-Run</span> — any brand-new sketch you draw is kept when you finish!',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'crofton',
+          stageView: '2d',
+          preset: 'freehand',
+          showCoords: true,
+          sliceEnabled: false,
+          showHull: true
+        });
+      }
+    },
+    {
+      act: 5,
+      target: '#mainCanvasWrap',
+      preferredSide: 'right',
+      tone: 'teal',
+      companions: [
+        { selector: '#view3dBtn', label: 'Active: 3D Crofton Mesa', interactive: false, badgePos: 'top-left' },
+        { selector: '#stageSliceTools', label: 'Slice θ', interactive: true, badgePos: 'top-right' },
+        { selector: 'label[for="showBraidToggle"]', label: 'Sine braid', interactive: true, badgePos: 'bottom-right' },
+        { selector: '[data-preset="reuleaux"]', label: 'Preset: Reuleaux △', interactive: false, badgePos: 'bottom-left' }
+      ],
+      title: 'Points Become Waves, Length Becomes Volume',
+      body: [
+        'In <span class="tour-ui-chip">3D Crofton Mesa</span>, each 2D corner <span class="tour-math">(x<sub>k</sub>, y<sub>k</sub>)</span> transforms into a dual sine wave <span class="tour-math">p<sub>k</sub>(θ) = x<sub>k</sub> cos θ + y<sub>k</sub> sin θ</span> braided across the <span class="tour-math">(θ, p)</span> floor.',
+        'The <span class="tour-ui-chip">Reuleaux △</span> rises into a snaking 2-story causeway whose cross-section width stays <span class="tour-math">1.000</span> at every angle — turning Barbier’s Theorem into Cavalieri’s sheared stack of cards!'
+      ],
+      callout: '<strong>Try it live:</strong> drag the 3D canvas to orbit, drag <span class="tour-ui-chip">Slice θ</span>, or toggle <span class="tour-ui-chip">Sine braid</span>.',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'crofton',
+          stageView: '3d',
+          preset: 'reuleaux',
+          showCoords: true,
+          sliceEnabled: true,
+          sliceDeg: 60,
+          showHull: false,
+          zMode: 'exact-n',
+          showBraid: true,
+          resetCamera: true
+        });
+        runBatch(400, false);
+      }
+    },
+    {
+      act: 5,
+      target: '#stageSubbar',
+      preferredSide: 'right',
+      tone: 'accent',
+      companions: [
+        { selector: '#mainCanvasWrap', label: '3D Mesa (Drag to Orbit)', interactive: true, badgePos: 'bottom-right' },
+        { selector: '[data-preset="pentagram-full"]', label: 'Preset: Full Pentagram', interactive: false, badgePos: 'bottom-right' }
+      ],
+      title: 'Shaving the Star Towers in 3D',
+      body: [
+        'Over <span class="tour-ui-chip">Full Pentagram</span>, tall terracotta <span class="tour-math">n = 4</span> towers erupt where interior chords cross inside the pentagon slab. Total mesa volume equals <span class="tour-math">2 · L</span>.',
+        'Compare all four surfaces in the highlighted bar: <span class="tour-ui-chip">Exact Mesa n</span>, <span class="tour-ui-chip">1-Bit Hull</span> (shaving the towers flat!), <span class="tour-ui-chip">Sampled KDE</span>, and the flat <span class="tour-ui-chip">Uniform PDF f</span>.'
+      ],
+      callout: '<strong>Try it live:</strong> click <span class="tour-ui-chip">1-Bit Hull</span> right above the canvas to watch the star towers collapse, then click <strong>Finish</strong>.',
+      prepare: () => {
+        applyTourBaseState({
+          mode: 'crofton',
+          stageView: '3d',
+          preset: 'pentagram-full',
+          showCoords: true,
+          sliceEnabled: false,
+          showHull: false,
+          zMode: 'exact-n',
+          showBraid: true,
+          resetCamera: true
+        });
+        runBatch(400, false);
+      }
+    }
+  ];
+
+  function scheduleTourPosition() {
+    if (!tourState.isOpen) return;
+    if (tourState.positionRaf !== null) return;
+    tourState.positionRaf = window.requestAnimationFrame(() => {
+      tourState.positionRaf = null;
+      positionTourOverlay();
+    });
+  }
+
+  function overlapArea(a, b) {
+    const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+    const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+    return ix * iy;
+  }
+
+  function isTourEventAllowed(ev) {
+    if (!tourState.isOpen) return true;
+    const t = ev.target;
+    if (t && typeof Node !== 'undefined' && t instanceof Node) {
+      if (dom.tourPopover && dom.tourPopover.contains(t)) return true;
+      if (dom.startTourBtn && dom.startTourBtn.contains(t)) return true;
+      for (let i = 0; i < tourState.activeInteractiveEls.length; i += 1) {
+        if (tourState.activeInteractiveEls[i].contains(t)) return true;
+      }
+    }
+    const cx = ev.clientX;
+    const cy = ev.clientY;
+    if (typeof cx === 'number' && typeof cy === 'number') {
+      for (let i = 0; i < tourState.activeInteractiveRects.length; i += 1) {
+        const r = tourState.activeInteractiveRects[i];
+        if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) return true;
+      }
+    }
+    return false;
+  }
+
+  function appendMaskHole(rect, rx) {
+    const hole = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    hole.setAttribute('x', String(rect.left));
+    hole.setAttribute('y', String(rect.top));
+    hole.setAttribute('width', String(rect.width));
+    hole.setAttribute('height', String(rect.height));
+    hole.setAttribute('rx', String(rx));
+    hole.setAttribute('ry', String(rx));
+    hole.setAttribute('fill', 'black');
+    dom.tourMaskHoles.appendChild(hole);
+  }
+
+  function positionTourOverlay() {
+    if (!tourState.isOpen || !dom.tourOverlay || dom.tourOverlay.hidden) return;
+    const step = TOUR_STEPS[tourState.stepIndex];
+    if (!step) return;
+    const target = document.querySelector(step.target);
+    if (!target) return;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let r = target.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw) {
+      target.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+      r = target.getBoundingClientRect();
+    }
+
+    // Sync full-viewport SVG multi-cutout mask
+    dom.tourBackdropSvg.setAttribute('viewBox', '0 0 ' + vw + ' ' + vh);
+    dom.tourBackdropSvg.setAttribute('width', String(vw));
+    dom.tourBackdropSvg.setAttribute('height', String(vh));
+    dom.tourMaskBg.setAttribute('width', String(vw));
+    dom.tourMaskBg.setAttribute('height', String(vh));
+    dom.tourBackdropRect.setAttribute('width', String(vw));
+    dom.tourBackdropRect.setAttribute('height', String(vh));
+
+    while (dom.tourMaskHoles.firstChild) dom.tourMaskHoles.removeChild(dom.tourMaskHoles.firstChild);
+    while (dom.tourCompanionsLayer.firstChild) dom.tourCompanionsLayer.removeChild(dom.tourCompanionsLayer.firstChild);
+
+    tourState.activeInteractiveEls = [];
+    tourState.activeInteractiveRects = [];
+
+    const pad = 6;
+    const sx = Math.max(0, Math.floor(r.left - pad));
+    const sy = Math.max(0, Math.floor(r.top - pad));
+    const sr = Math.min(vw, Math.ceil(r.right + pad));
+    const sb = Math.min(vh, Math.ceil(r.bottom + pad));
+    const sw = Math.max(0, sr - sx);
+    const sh = Math.max(0, sb - sy);
+    const spotRect = { left: sx, top: sy, right: sr, bottom: sb, width: sw, height: sh };
+
+    appendMaskHole(spotRect, 12);
+    tourState.activeInteractiveEls.push(target);
+    tourState.activeInteractiveRects.push(spotRect);
+
+    dom.tourSpotlight.style.left = sx + 'px';
+    dom.tourSpotlight.style.top = sy + 'px';
+    dom.tourSpotlight.style.width = sw + 'px';
+    dom.tourSpotlight.style.height = sh + 'px';
+    dom.tourSpotlight.classList.toggle('is-teal', step.tone === 'teal');
+
+    // Render companion SVG mask holes, dashed rings, and floating locator badges
+    const interactiveCompRects = [];
+    const softCompRects = [];
+    const comps = Array.isArray(step.companions) ? step.companions : [];
+    for (let i = 0; i < comps.length; i += 1) {
+      const comp = comps[i];
+      const el = document.querySelector(comp.selector);
+      if (!el || el.offsetParent === null) continue;
+      const cr = el.getBoundingClientRect();
+      if (cr.width <= 0 || cr.height <= 0) continue;
+
+      const cPad = 5;
+      const cx = Math.max(0, Math.floor(cr.left - cPad));
+      const cy = Math.max(0, Math.floor(cr.top - cPad));
+      const cRight = Math.min(vw, Math.ceil(cr.right + cPad));
+      const cBottom = Math.min(vh, Math.ceil(cr.bottom + cPad));
+      const cRect = {
+        left: cx,
+        top: cy,
+        right: cRight,
+        bottom: cBottom,
+        width: Math.max(0, cRight - cx),
+        height: Math.max(0, cBottom - cy)
+      };
+
+      appendMaskHole(cRect, 10);
+      if (comp.interactive) {
+        tourState.activeInteractiveEls.push(el);
+        tourState.activeInteractiveRects.push(cRect);
+        interactiveCompRects.push(cRect);
+      } else {
+        softCompRects.push(cRect);
+      }
+
+      const ring = document.createElement('div');
+      ring.className = 'tour-companion-ring' + (comp.interactive ? ' is-interactive' : '');
+      ring.style.left = cx + 'px';
+      ring.style.top = cy + 'px';
+      ring.style.width = cRect.width + 'px';
+      ring.style.height = cRect.height + 'px';
+
+      let badgePos = comp.badgePos || 'top-right';
+      if (cy < 20 && badgePos.indexOf('top-') === 0) {
+        badgePos = badgePos.replace('top-', 'bottom-');
+      } else if (cBottom > vh - 20 && badgePos.indexOf('bottom-') === 0) {
+        badgePos = badgePos.replace('bottom-', 'top-');
+      }
+      const badge = document.createElement('span');
+      badge.className = 'tour-companion-badge pos-' + badgePos;
+      badge.textContent = comp.label;
+      ring.appendChild(badge);
+      dom.tourCompanionsLayer.appendChild(ring);
+    }
+
+    // Apply wide-dock width before measuring popover size
+    const pop = dom.tourPopover;
+    pop.classList.toggle('is-wide-dock', Boolean(step.wide));
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    const popRect = pop.getBoundingClientRect();
+    const pw = popRect.width;
+    const ph = popRect.height;
+    const margin = 12;
+    const gap = 16;
+
+    const hardAvoid = [spotRect].concat(interactiveCompRects);
+    const softAvoid = softCompRects;
+    const scoreRect = (c) => {
+      let hardPen = 0;
+      let softPen = 0;
+      for (let i = 0; i < hardAvoid.length; i += 1) hardPen += overlapArea(c, hardAvoid[i]);
+      for (let i = 0; i < softAvoid.length; i += 1) softPen += overlapArea(c, softAvoid[i]);
+      return { hardPen, total: hardPen * 1000 + softPen * 10 };
+    };
+    const clampCand = (l, t) => {
+      const cl = Math.max(margin, Math.min(vw - pw - margin, Math.round(l)));
+      const ct = Math.max(margin, Math.min(vh - ph - margin, Math.round(t)));
+      return { left: cl, top: ct, right: cl + pw, bottom: ct + ph };
+    };
+
+    let chosen = null;
+    let chosenSide = null;
+    let isDocked = false;
+
+    if (step.dockOver) {
+      const dockEl = document.querySelector(step.dockOver);
+      if (dockEl && dockEl.offsetParent !== null) {
+        const dr = dockEl.getBoundingClientRect();
+        if (dr.width > 0 && dr.height > 0) {
+          const dLeft = dr.left + (dr.width - pw) * 0.5;
+          const dTop = dr.top + (dr.height - ph) * 0.5;
+          const dockCands = [clampCand(dLeft, dTop)];
+          const blockers = hardAvoid.concat(softAvoid);
+          for (let i = 0; i < blockers.length; i += 1) {
+            const b = blockers[i];
+            if (b.bottom < vh - ph * 0.5 && overlapArea(dockCands[0], b) > 0) {
+              dockCands.push(clampCand(dLeft, b.bottom + 8));
+            }
+          }
+          dockCands.push(clampCand(dLeft, vh - ph - margin));
+          let bestDock = dockCands[0];
+          let bestDockScore = scoreRect(bestDock);
+          for (let i = 1; i < dockCands.length; i += 1) {
+            const sc = scoreRect(dockCands[i]);
+            if (sc.total < bestDockScore.total) {
+              bestDock = dockCands[i];
+              bestDockScore = sc;
+            }
+          }
+          if (bestDockScore.hardPen === 0) {
+            chosen = bestDock;
+            isDocked = true;
+          }
+        }
+      }
+    }
+
+    if (!chosen) {
+      const tcx = sx + sw * 0.5;
+      const tcy = sy + sh * 0.5;
+      const order = [step.preferredSide, 'right', 'left', 'top', 'bottom'].filter(
+        (s, i, arr) => s && arr.indexOf(s) === i
+      );
+      const candidates = [];
+      for (let oi = 0; oi < order.length; oi += 1) {
+        const side = order[oi];
+        let raw = [];
+        if (side === 'right') {
+          const lx = sr + gap;
+          raw = [
+            clampCand(lx, tcy - ph * 0.5),
+            clampCand(lx, sy),
+            clampCand(lx, sb - ph)
+          ];
+        } else if (side === 'left') {
+          const lx = sx - gap - pw;
+          raw = [
+            clampCand(lx, tcy - ph * 0.5),
+            clampCand(lx, sy),
+            clampCand(lx, sb - ph)
+          ];
+        } else if (side === 'bottom') {
+          const ty = sb + gap;
+          raw = [
+            clampCand(tcx - pw * 0.5, ty),
+            clampCand(sx, ty),
+            clampCand(sr - pw, ty)
+          ];
+        } else {
+          const ty = sy - gap - ph;
+          raw = [
+            clampCand(tcx - pw * 0.5, ty),
+            clampCand(sx, ty),
+            clampCand(sr - pw, ty)
+          ];
+        }
+        for (let ai = 0; ai < raw.length; ai += 1) {
+          const c = raw[ai];
+          const sc = scoreRect(c);
+          const dist = Math.hypot((c.left + pw * 0.5) - tcx, (c.top + ph * 0.5) - tcy);
+          candidates.push({ rect: c, side, oi, ai, total: sc.total, dist });
+        }
+      }
+      candidates.sort((a, b) => {
+        if (a.total !== b.total) return a.total - b.total;
+        if (a.oi !== b.oi) return a.oi - b.oi;
+        if (a.ai !== b.ai) return a.ai - b.ai;
+        return a.dist - b.dist;
+      });
+      chosen = candidates[0].rect;
+      chosenSide = candidates[0].side;
+    }
+
+    pop.style.left = chosen.left + 'px';
+    pop.style.top = chosen.top + 'px';
+
+    const tcx = sx + sw * 0.5;
+    const tcy = sy + sh * 0.5;
+    if (isDocked || overlapArea(chosen, spotRect) > 0) {
+      dom.tourArrow.hidden = true;
+    } else {
+      dom.tourArrow.hidden = false;
+      dom.tourArrow.setAttribute('data-side', chosenSide);
+      if (chosenSide === 'right' || chosenSide === 'left') {
+        const ay = Math.max(18, Math.min(ph - 32, Math.round(tcy - chosen.top - 7)));
+        dom.tourArrow.style.top = ay + 'px';
+        dom.tourArrow.style.left = '';
+      } else {
+        const ax = Math.max(20, Math.min(pw - 34, Math.round(tcx - chosen.left - 7)));
+        dom.tourArrow.style.left = ax + 'px';
+        dom.tourArrow.style.top = '';
+      }
+    }
+  }
+
+  function renderTourStepUi(stepIdx) {
+    const step = TOUR_STEPS[stepIdx];
+    const total = TOUR_STEPS.length;
+    const isLast = stepIdx === total - 1;
+
+    dom.tourPopover.classList.toggle('is-teal', step.tone === 'teal');
+    dom.tourStepBadge.textContent = 'Act ' + ['', 'I', 'II', 'III', 'IV', 'V'][step.act] + ' · Step ' + (stepIdx + 1) + ' of ' + total;
+    dom.tourActSubtitle.textContent = TOUR_ACT_TITLES[step.act];
+    dom.tourTitle.textContent = step.title;
+    dom.tourBody.innerHTML = step.body.map((p) => '<p>' + p + '</p>').join('');
+    if (step.callout) {
+      dom.tourCallout.hidden = false;
+      dom.tourCallout.innerHTML = step.callout;
+    } else {
+      dom.tourCallout.hidden = true;
+      dom.tourCallout.innerHTML = '';
+    }
+
+    dom.tourActButtons.forEach((btn) => {
+      const actNum = Number(btn.dataset.tourAct);
+      const isCurrent = actNum === step.act;
+      const visited = Array.from(tourState.visitedSteps).some((idx) => TOUR_STEPS[idx].act === actNum);
+      btn.classList.toggle('is-active', isCurrent);
+      btn.classList.toggle('is-visited', !isCurrent && visited);
+      btn.setAttribute('aria-current', isCurrent ? 'step' : 'false');
+    });
+
+    dom.tourPrevBtn.disabled = stepIdx === 0;
+    dom.tourNextBtn.textContent = isLast ? 'Finish' : 'Next';
+  }
+
+  function goToTourStep(stepIdx) {
+    const clamped = Math.max(0, Math.min(TOUR_STEPS.length - 1, stepIdx));
+    tourState.stepIndex = clamped;
+    tourState.visitedSteps.add(clamped);
+    const step = TOUR_STEPS[clamped];
+
+    hideTooltip();
+    if (typeof step.prepare === 'function') {
+      step.prepare();
+    }
+    renderTourStepUi(clamped);
+    dom.tourOverlay.hidden = false;
+    dom.tourPopover.hidden = false;
+    positionTourOverlay();
+    scheduleTourPosition();
+    try {
+      dom.tourPopover.focus({ preventScroll: true });
+    } catch (_) {
+      /* ignore focus errors */
+    }
+  }
+
+  function startTour(startStep) {
+    hideTooltip();
+    stopAutoRun();
+    if (!tourState.isOpen) {
+      tourState.savedFreehandStrokes = cloneStrokes(state.freehandStrokes);
+      tourState.drewDuringTour = false;
+      tourState.returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : dom.startTourBtn;
+      tourState.visitedSteps.clear();
+    }
+    tourState.isOpen = true;
+    goToTourStep(typeof startStep === 'number' ? startStep : 0);
+  }
+
+  function closeTour(opts) {
+    const o = opts || {};
+    if (!tourState.isOpen) return;
+    if (o.markSeen !== false) {
+      markTourSeen();
+    }
+    tourState.isOpen = false;
+    tourState.activeInteractiveEls = [];
+    tourState.activeInteractiveRects = [];
+    if (tourState.positionRaf !== null) {
+      window.cancelAnimationFrame(tourState.positionRaf);
+      tourState.positionRaf = null;
+    }
+    dom.tourOverlay.hidden = true;
+    dom.tourPopover.hidden = true;
+
+    if (tourState.savedFreehandStrokes !== null) {
+      const keepNewSketch = tourState.drewDuringTour
+        && tourState.savedFreehandStrokes.length === 0
+        && state.freehandStrokes.length > 0;
+      if (!keepNewSketch) {
+        state.freehandStrokes = cloneStrokes(tourState.savedFreehandStrokes);
+        if (state.activePreset === 'freehand') {
+          state.geometry = buildGeometry(state.freehandStrokes);
+        }
+      }
+      tourState.savedFreehandStrokes = null;
+      tourState.drewDuringTour = false;
+    }
+
+    if (o.returnTo2D) {
+      state.stageView = '2d';
+      state.sliceEnabled = false;
+      state.showCoords = true;
+      dom.sliceToggle.checked = false;
+      dom.showCoordsToggle.checked = true;
+      syncStageViewUi();
+      updatePresetUi();
+      updateReadouts(false);
+      resizeAll();
+    } else {
+      updatePresetUi();
+      updateReadouts(false);
+      renderMainCanvas();
+    }
+
+    if (tourState.returnFocusEl && typeof tourState.returnFocusEl.focus === 'function') {
+      try {
+        tourState.returnFocusEl.focus({ preventScroll: true });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    tourState.returnFocusEl = null;
+  }
+
   /* ---------- Freehand Pointer Events ---------- */
 
   function pointerEventToWorld(ev) {
@@ -3038,6 +4544,7 @@
       if (rawLen >= 0.005) {
         const smoothed = chaikinOpenPass(raw);
         state.freehandStrokes.push(smoothed);
+        if (tourState.isOpen) tourState.drewDuringTour = true;
       }
     }
 
@@ -3100,11 +4607,66 @@
     dom.zModeButtons.forEach((btn) => {
       btn.addEventListener('click', () => setZMode(btn.dataset.zmode));
     });
+    dom.showBraidToggle.addEventListener('change', (ev) => {
+      state.showBraid = ev.target.checked;
+      renderMainCanvas();
+    });
+    dom.sliceToggle.addEventListener('change', (ev) => {
+      state.sliceEnabled = ev.target.checked;
+      updateReadouts(false);
+      renderMainCanvas();
+    });
+    dom.sliceThetaSlider.addEventListener('input', (ev) => {
+      state.sliceDeg = Number(ev.target.value);
+      dom.sliceThetaReadout.textContent = state.sliceDeg + '°';
+      if (!state.sliceEnabled) {
+        state.sliceEnabled = true;
+        dom.sliceToggle.checked = true;
+      }
+      updateReadouts(false);
+      renderMainCanvas();
+    });
     dom.reset3dViewBtn.addEventListener('click', reset3dView);
+
+    // 5-Act Walkthrough Tour controls
+    dom.startTourBtn.addEventListener('click', () => startTour(0));
+    dom.tourCloseBtn.addEventListener('click', () => closeTour({ markSeen: true }));
+    dom.tourSkipBtn.addEventListener('click', () => closeTour({ markSeen: true }));
+    dom.tourPrevBtn.addEventListener('click', () => {
+      if (tourState.stepIndex > 0) goToTourStep(tourState.stepIndex - 1);
+    });
+    dom.tourNextBtn.addEventListener('click', () => {
+      if (tourState.stepIndex >= TOUR_STEPS.length - 1) {
+        closeTour({ markSeen: true, returnTo2D: true });
+      } else {
+        goToTourStep(tourState.stepIndex + 1);
+      }
+    });
+    dom.tourActButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const actNum = Number(btn.dataset.tourAct);
+        const targetStep = TOUR_ACT_FIRST_STEP[actNum];
+        if (typeof targetStep === 'number') {
+          goToTourStep(targetStep);
+        }
+      });
+    });
+
+    // Capture-phase guard keeps dimmed background non-interactive while leaving
+    // primary spotlight and interactive companions (including canvas drags) live.
+    const guardTourEvent = (ev) => {
+      if (tourState.isOpen && !isTourEventAllowed(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+      }
+    };
+    document.addEventListener('pointerdown', guardTourEvent, true);
+    document.addEventListener('click', guardTourEvent, true);
 
     dom.mainCanvas.addEventListener('pointerdown', (ev) => {
       hideTooltip();
-      if (state.stageView === '3d') {
+      if (state.stageView !== '2d') {
         if (ev.button !== undefined && ev.button !== 0 && ev.pointerType === 'mouse') return;
         ev.preventDefault();
         state.isOrbiting = true;
@@ -3157,10 +4719,39 @@
 
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        hideTooltip();
+        if (tourState.isOpen) {
+          closeTour({ markSeen: true });
+        } else {
+          hideTooltip();
+        }
         return;
       }
       const tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '';
+      if (tourState.isOpen) {
+        if (ev.key === 'ArrowRight' && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+          ev.preventDefault();
+          if (tourState.stepIndex >= TOUR_STEPS.length - 1) {
+            closeTour({ markSeen: true, returnTo2D: true });
+          } else {
+            goToTourStep(tourState.stepIndex + 1);
+          }
+          return;
+        }
+        if (ev.key === 'ArrowLeft' && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+          ev.preventDefault();
+          if (tourState.stepIndex > 0) goToTourStep(tourState.stepIndex - 1);
+          return;
+        }
+        if (ev.key === 'Enter' && tag !== 'button' && tag !== 'input' && tag !== 'select' && tag !== 'textarea' && tag !== 'a') {
+          ev.preventDefault();
+          if (tourState.stepIndex >= TOUR_STEPS.length - 1) {
+            closeTour({ markSeen: true, returnTo2D: true });
+          } else {
+            goToTourStep(tourState.stepIndex + 1);
+          }
+          return;
+        }
+      }
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') return;
       if (ev.code === 'Space') {
         ev.preventDefault();
@@ -3182,8 +4773,12 @@
     window.addEventListener('resize', () => {
       hideTooltip();
       resizeAll();
+      if (tourState.isOpen) scheduleTourPosition();
     });
-    window.addEventListener('scroll', hideTooltip, { passive: true });
+    window.addEventListener('scroll', () => {
+      hideTooltip();
+      if (tourState.isOpen) scheduleTourPosition();
+    }, { passive: true });
   }
 
   function init() {
@@ -3205,10 +4800,14 @@
         stageView: state.stageView,
         zMode: state.zMode,
         showCoords: state.showCoords,
+        showBraid: state.showBraid,
+        sliceEnabled: state.sliceEnabled,
+        sliceDeg: state.sliceDeg,
         camera: { yaw: state.camera.yaw, pitch: state.camera.pitch },
         sampleCount: state.distTracker.totalCount,
         lastSample: state.distTracker.lastSample,
         activePreset: state.activePreset,
+        freehandStrokesCount: state.freehandStrokes.length,
         totalLength: state.geometry.totalLength,
         hullPerimeter: state.geometry.hullPerimeter,
         pieceCount: state.geometry.pieceCount,
@@ -3221,9 +4820,22 @@
         historySpan: state.history.length >= 2
           ? [state.history[0].n, state.history[1].n, state.history[state.history.length - 1].n]
           : [],
-        autoRunning: state.autoRunning
-      })
+        autoRunning: state.autoRunning,
+        tourOpen: tourState.isOpen,
+        tourStep: tourState.stepIndex,
+        tourAct: tourState.isOpen ? TOUR_STEPS[tourState.stepIndex].act : null
+      }),
+      startTour,
+      goToTourStep,
+      closeTour
     };
+
+    const params = new URLSearchParams(window.location.search || '');
+    const forceTour = params.get('tour') === '1';
+    const noTour = params.get('notour') === '1';
+    if (forceTour || (!noTour && !isTourSeen())) {
+      window.requestAnimationFrame(() => startTour(0));
+    }
   }
 
   if (document.readyState === 'loading') {
